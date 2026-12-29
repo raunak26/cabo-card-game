@@ -35,7 +35,23 @@ Start the React app in a second terminal:
 npm start
 ```
 
-The client connects to `ws://localhost:8080`.
+The development client connects to `ws://localhost:8080`.
+
+## Online play
+Open [Cabo](https://cabo-card-game-nine.vercel.app), create a room and send
+friends the six-character code. Everyone should use the same site. Keep the
+tab open to keep your seat; choose Leave to exit immediately.
+
+Production uses a same-origin secure WebSocket at `/api/ws` on Vercel Fluid
+compute. The function uses Vercel Queues in `iad1` with project OIDC, not
+browser credentials. Each worker follows the room's versioned snapshots,
+retained for one hour. They contain the private game state, while browsers
+only receive individual player views. A tab can reconnect with its private
+in-memory seat token. Inactive seats expire after about 75-100 seconds while
+other players are connected. Rooms are temporary, not saved games.
+
+Run `npm test -- --watchAll=false --runInBand` for local game tests and
+multi-worker WebSocket tests with a simulated queue.
 
 ## Build
 ```bash

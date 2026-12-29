@@ -2,9 +2,17 @@
 // Run with: node server.js
 
 const WebSocket = require('ws');
+const { randomInt } = require('node:crypto');
 
-const games = new Map();
-const clients = new Map(); // Map<WebSocket, { playerId, gameCode }>
+function roomCode() {
+  return randomInt(36 ** 6).toString(36).padStart(6, '0').toUpperCase();
+}
+
+function validateEntry(message) {
+  return typeof message.playerName === 'string' && message.playerName.trim().length > 0 &&
+    message.playerName.length <= 20 && typeof message.playerId === 'string' &&
+    /^[a-zA-Z0-9_-]{1,80}$/.test(message.playerId);
+}
 
 function send(client, message) {
   if (client.readyState === WebSocket.OPEN) {
@@ -41,23 +49,6 @@ function serializeGameForPlayer(game, viewerId) {
   };
 }
 
-function broadcastGame(gameCode, type, game, extra = {}, excludeClient = null) {
-  clients.forEach((clientInfo, client) => {
-    if (
-      clientInfo.gameCode === gameCode &&
-      client !== excludeClient &&
-      client.readyState === WebSocket.OPEN
-    ) {
-      const resolvedExtra = typeof extra === 'function' ? extra(clientInfo.playerId) : extra;
-      send(client, {
-        type,
-        game: serializeGameForPlayer(game, clientInfo.playerId),
-        ...resolvedExtra
-      });
-    }
-  });
-}
-
 function createDeck() {
   const suits = ['♠', '♥', '♦', '♣'];
   const values = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
@@ -75,7 +66,7 @@ function createDeck() {
 function shuffle(cards) {
   const deck = [...cards];
   for (let i = deck.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = randomInt(i + 1);
     [deck[i], deck[j]] = [deck[j], deck[i]];
   }
   return deck;
@@ -139,14 +130,16 @@ function switchCards(player, opponent, selection) {
   opponent.cards[opponentCardIndex] = own;
 }
 
-// Matching is legal during a guided preview. Never swap a different card
-// just because it moved into one of the selected slots.
+// A room can be restored from JSON, so compare cards by rank and suit, not reference.
 function refreshGuidedSelection(game) {
   const action = game.pendingAction;
   const selection = action?.selection;
   if (!selection) return;
-  selection.playerCardIndex = getPlayer(game, action.playerId).cards.indexOf(selection.playerCard);
-  selection.opponentCardIndex = getPlayer(game, selection.opponentId)?.cards.indexOf(selection.opponentCard) ?? -1;
+  const find = (id, card) => getPlayer(game, id)?.cards.findIndex(
+    candidate => candidate.value === card.value && candidate.suit === card.suit
+  ) ?? -1;
+  selection.playerCardIndex = find(action.playerId, selection.playerCard);
+  selection.opponentCardIndex = find(selection.opponentId, selection.opponentCard);
   if (selection.playerCardIndex < 0 || selection.opponentCardIndex < 0) {
     completeTurn(game, action.playerId);
   }
@@ -181,37 +174,32 @@ function completeTurn(game, completedPlayerId) {
   game.currentPlayerId = game.players[game.currentTurn].id;
 }
 
-function assertCurrentPlayerTurn(client, game, playerId) {
+class MoveError extends Error {}
+
+function assertCurrentPlayerTurn(game, playerId) {
   if (!game || game.state !== 'playing') {
-    sendError(client, 'Game is not currently playing');
-    return false;
+    throw new MoveError('Game is not currently playing');
   }
 
   if (game.currentPlayerId !== playerId) {
-    sendError(client, 'Not your turn');
-    return false;
+    throw new MoveError('Not your turn');
   }
 
-  return true;
 }
 
-function assertPendingAction(client, game, playerId, actionType) {
+function assertPendingAction(game, playerId, actionType) {
   if (!game || game.state !== 'playing') {
-    sendError(client, 'Game is not currently playing');
-    return false;
+    throw new MoveError('Game is not currently playing');
   }
 
   if (!game.pendingAction || game.pendingAction.playerId !== playerId) {
-    sendError(client, 'No action is waiting on you');
-    return false;
+    throw new MoveError('No action is waiting on you');
   }
 
   if (game.pendingAction.type !== actionType) {
-    sendError(client, 'That move does not match the pending action');
-    return false;
+    throw new MoveError('That move does not match the pending action');
   }
 
-  return true;
 }
 
 function createGame(code, hostId, hostName) {
@@ -260,7 +248,7 @@ function startRound(game, newDeck) {
     player.score = 0;
     player.cards = Array.from({ length: 4 }, () => drawFromDeck(game));
   }
-  broadcastGame(game.code, 'GAME_STARTED', game);
+  return { type: 'GAME_STARTED' };
 }
 
 function returnToLobby(game) {
@@ -284,26 +272,18 @@ function updateRoster(game, newDeck, event) {
     if (game.players.length >= 2) return startRound(game, newDeck);
     returnToLobby(game);
   }
-  broadcastGame(game.code, event, game);
+  return { type: event };
 }
 
-function removeClientFromGame(ws, newDeck) {
-  const clientInfo = clients.get(ws);
-  if (!clientInfo) return;
-  clients.delete(ws);
-
-  const game = games.get(clientInfo.gameCode);
-  if (!game) return;
-
-  const leavingIndex = game.players.findIndex((player) => player.id === clientInfo.playerId);
-  game.players = game.players.filter((player) => player.id !== clientInfo.playerId);
+function removePlayer(game, playerId, newDeck) {
+  const leavingIndex = game.players.findIndex((player) => player.id === playerId);
+  game.players = game.players.filter((player) => player.id !== playerId);
 
   if (game.players.length === 0) {
-    games.delete(clientInfo.gameCode);
-    return;
+    return { type: 'PLAYER_LEFT' };
   }
 
-  if (game.host === clientInfo.playerId) {
+  if (game.host === playerId) {
     game.host = game.players[0].id;
     game.players[0].isHost = true;
   }
@@ -311,472 +291,440 @@ function removeClientFromGame(ws, newDeck) {
   if ((game.state === 'playing' || game.state === 'memorizing') && game.players.length === 1) {
     returnToLobby(game);
   } else if (game.state === 'playing') {
-    if (game.currentPlayerId === clientInfo.playerId) {
+    if (game.currentPlayerId === playerId) {
       // The next seat has shifted into the departing player's position.
       game.currentTurn = leavingIndex - 1;
-      completeTurn(game, clientInfo.playerId);
+      completeTurn(game, playerId);
     } else {
       game.currentTurn = game.players.findIndex((player) => player.id === game.currentPlayerId);
-      game.finalTurns = game.finalTurns.filter((id) => id !== clientInfo.playerId);
+      game.finalTurns = game.finalTurns.filter((id) => id !== playerId);
       refreshGuidedSelection(game);
     }
   }
 
-  updateRoster(game, newDeck, 'PLAYER_LEFT');
+  return updateRoster(game, newDeck, 'PLAYER_LEFT');
 }
 
-function handleConnection(ws, newDeck) {
-  ws.on('message', (data) => {
-    try {
-      const message = JSON.parse(data);
-      const game = message.gameCode ? games.get(message.gameCode) : null;
-      const member = clients.get(ws);
-      if (message.type === 'CREATE_GAME' || message.type === 'JOIN_GAME') {
-        if (member || !message.playerId || !message.playerName) {
-          return sendError(ws, 'Enter a name and leave any existing game first');
-        }
-      } else if (!member || member.playerId !== message.playerId || member.gameCode !== message.gameCode) {
-        return sendError(ws, 'You are not in this game');
+// Apply one command synchronously, independent of where the players are connected.
+function applyMove(game, message, newDeck = createDeck) {
+  switch (message.type) {
+    case 'JOIN_GAME': {
+      if (!game) {
+        throw new MoveError('Game not found');
       }
 
-      switch (message.type) {
-        case 'CREATE_GAME': {
-          const code = Math.random().toString(36).substring(2, 8).toUpperCase();
-          const newGame = createGame(code, message.playerId, message.playerName);
-          games.set(code, newGame);
-          clients.set(ws, { playerId: message.playerId, gameCode: code });
-          send(ws, {
-            type: 'GAME_CREATED',
-            gameCode: code,
-            game: serializeGameForPlayer(newGame, message.playerId)
-          });
-          break;
-        }
-
-        case 'JOIN_GAME': {
-          if (!game) {
-            sendError(ws, 'Game not found');
-            break;
-          }
-
-          if (game.state !== 'lobby') {
-            sendError(ws, 'Game already started');
-            break;
-          }
-
-          if (game.players.length >= 8) {
-            sendError(ws, 'Game is full');
-            break;
-          }
-
-          if (game.players.some((player) => player.name === message.playerName || player.id === message.playerId)) {
-            sendError(ws, 'Player name already taken');
-            break;
-          }
-
-          game.players.push({
-            id: message.playerId,
-            name: message.playerName,
-            isHost: false,
-            cards: [],
-            score: 0,
-            readyForRematch: false
-          });
-
-          clients.set(ws, { playerId: message.playerId, gameCode: message.gameCode });
-          broadcastGame(message.gameCode, 'GAME_JOINED', game);
-          break;
-        }
-
-        case 'START_GAME': {
-          if (game?.state !== 'lobby') {
-            sendError(ws, 'Start a game from the lobby');
-            break;
-          }
-
-          if (game.host !== message.playerId) {
-            sendError(ws, 'Only the host can start the game');
-            break;
-          }
-
-          if (game.players.length < 2) {
-            sendError(ws, 'Need at least 2 players');
-            break;
-          }
-
-          startRound(game, newDeck);
-          break;
-        }
-
-        case 'HIDE_CARDS': {
-          if (game?.state !== 'memorizing' || message.round !== game.round) {
-            sendError(ws, 'The opening peek is over');
-            break;
-          }
-          getPlayer(game, message.playerId).memorized = true;
-          updateRoster(game, newDeck, 'GAME_UPDATED');
-          break;
-        }
-
-        case 'PLAY_AGAIN': {
-          if (game?.state !== 'finished') {
-            sendError(ws, 'Finish the current round first');
-            break;
-          }
-          getPlayer(game, message.playerId).readyForRematch = true;
-          updateRoster(game, newDeck, 'GAME_UPDATED');
-          break;
-        }
-
-        case 'DRAW_CARD': {
-          if (!assertCurrentPlayerTurn(ws, game, message.playerId)) break;
-
-          if (game.pendingAction) {
-            sendError(ws, 'Resolve the pending action first');
-            break;
-          }
-
-          if (game.drawnCard) {
-            sendError(ws, 'Already drew a card this turn');
-            break;
-          }
-
-          const card = drawFromDeck(game);
-          if (!card) {
-            sendError(ws, 'No cards left to draw');
-            break;
-          }
-
-          game.drawnCard = card;
-          broadcastGame(message.gameCode, 'CARD_DRAWN', game, (viewerId) => ({
-            playerId: message.playerId,
-            ...(viewerId === message.playerId ? { drawnCard: card } : {})
-          }));
-          break;
-        }
-
-        case 'REPLACE_CARD': {
-          if (!assertCurrentPlayerTurn(ws, game, message.playerId)) break;
-
-          if (game.pendingAction || !game.drawnCard) {
-            sendError(ws, 'Draw a card before replacing one');
-            break;
-          }
-
-          const player = getPlayer(game, message.playerId);
-          if (!player || !isValidCardIndex(player, message.cardIndex)) {
-            sendError(ws, 'Invalid card selection');
-            break;
-          }
-
-          const oldCard = player.cards[message.cardIndex];
-          player.cards[message.cardIndex] = game.drawnCard;
-          game.discardPile.push(oldCard);
-          completeTurn(game, message.playerId);
-          broadcastGame(message.gameCode, 'CARD_REPLACED', game, {
-            playerId: message.playerId,
-            cardIndex: message.cardIndex
-          });
-          break;
-        }
-
-        case 'DISCARD_DRAWN': {
-          if (!assertCurrentPlayerTurn(ws, game, message.playerId)) break;
-
-          if (game.pendingAction || !game.drawnCard) {
-            sendError(ws, 'Draw a card before discarding one');
-            break;
-          }
-
-          const discardedCard = game.drawnCard;
-          const actionType = getActionType(discardedCard);
-          game.discardPile.push(discardedCard);
-          game.drawnCard = null;
-
-          if (!actionType) {
-            completeTurn(game, message.playerId);
-            broadcastGame(message.gameCode, 'CARD_DISCARDED', game);
-            break;
-          }
-
-          game.pendingAction = {
-            playerId: message.playerId,
-            type: actionType,
-            card: discardedCard,
-            selection: null
-          };
-          broadcastGame(message.gameCode, 'ACTION_PENDING', game);
-          break;
-        }
-
-        case 'SKIP_ACTION': {
-          if (!game?.pendingAction || game.pendingAction.playerId !== message.playerId) {
-            sendError(ws, 'No action is waiting on you');
-            break;
-          }
-
-          completeTurn(game, message.playerId);
-          broadcastGame(message.gameCode, 'ACTION_COMPLETED', game);
-          break;
-        }
-
-        case 'CALL_CABO': {
-          if (!assertCurrentPlayerTurn(ws, game, message.playerId)) break;
-
-          if (game.drawnCard || game.pendingAction) {
-            sendError(ws, 'Call Cabo before drawing');
-            break;
-          }
-
-          if (game.caboCallerId) {
-            sendError(ws, 'Cabo already called');
-            break;
-          }
-
-          game.caboCallerId = message.playerId;
-          // Keep the original order even if the caller or another player disconnects.
-          game.finalTurns = game.players.slice(game.currentTurn + 1)
-            .concat(game.players.slice(0, game.currentTurn))
-            .map((player) => player.id);
-          broadcastGame(message.gameCode, 'CABO_CALLED', game, {
-            callerName: getPlayer(game, message.playerId)?.name || 'A player'
-          });
-          break;
-        }
-
-        case 'PEEK_OWN_CARD': {
-          if (!assertPendingAction(ws, game, message.playerId, 'peekOwn')) break;
-
-          const player = getPlayer(game, message.playerId);
-          if (!player || !isValidCardIndex(player, message.cardIndex)) {
-            sendError(ws, 'Invalid card selection');
-            break;
-          }
-
-          const card = player.cards[message.cardIndex];
-          completeTurn(game, message.playerId);
-          send(ws, {
-            type: 'CARD_PEEKED',
-            game: serializeGameForPlayer(game, message.playerId),
-            card,
-            cardIndex: message.cardIndex
-          });
-          broadcastGame(message.gameCode, 'GAME_UPDATED', game, {}, ws);
-          break;
-        }
-
-        case 'PEEK_OPPONENT_CARD': {
-          if (!assertPendingAction(ws, game, message.playerId, 'peekOpponent')) break;
-
-          const opponent = getPlayer(game, message.opponentId);
-          if (!opponent || opponent.id === message.playerId || !isValidCardIndex(opponent, message.cardIndex)) {
-            sendError(ws, 'Invalid opponent card selection');
-            break;
-          }
-
-          if (isProtectedTarget(game, message.playerId, message.opponentId)) {
-            sendError(ws, 'That player called Cabo, so their cards are protected');
-            break;
-          }
-
-          const card = opponent.cards[message.cardIndex];
-          completeTurn(game, message.playerId);
-          send(ws, {
-            type: 'OPPONENT_CARD_PEEKED',
-            game: serializeGameForPlayer(game, message.playerId),
-            card,
-            cardIndex: message.cardIndex,
-            opponentId: message.opponentId
-          });
-          broadcastGame(message.gameCode, 'GAME_UPDATED', game, {}, ws);
-          break;
-        }
-
-        case 'SWITCH_CARDS': {
-          if (!assertPendingAction(ws, game, message.playerId, 'blindSwitch')) break;
-
-          const player = getPlayer(game, message.playerId);
-          const opponent = getPlayer(game, message.opponentId);
-          if (
-            !player ||
-            !opponent ||
-            player === opponent ||
-            !isValidCardIndex(player, message.playerCardIndex) ||
-            !isValidCardIndex(opponent, message.opponentCardIndex)
-          ) {
-            sendError(ws, 'Invalid card selection');
-            break;
-          }
-
-          if (isProtectedTarget(game, message.playerId, message.opponentId)) {
-            sendError(ws, 'That player called Cabo, so their cards are protected');
-            break;
-          }
-
-          switchCards(player, opponent, message);
-          completeTurn(game, message.playerId);
-          broadcastGame(message.gameCode, 'CARDS_SWITCHED', game);
-          break;
-        }
-
-        case 'GUIDED_PEEK': {
-          if (!assertPendingAction(ws, game, message.playerId, 'guidedSwitch')) break;
-          if (game.pendingAction.selection) {
-            sendError(ws, 'Decide whether to switch the inspected cards');
-            break;
-          }
-
-          const player = getPlayer(game, message.playerId);
-          const opponent = getPlayer(game, message.opponentId);
-          if (
-            !player ||
-            !opponent ||
-            player === opponent ||
-            !isValidCardIndex(player, message.playerCardIndex) ||
-            !isValidCardIndex(opponent, message.opponentCardIndex)
-          ) {
-            sendError(ws, 'Invalid card selection');
-            break;
-          }
-
-          if (isProtectedTarget(game, message.playerId, message.opponentId)) {
-            sendError(ws, 'That player called Cabo, so their cards are protected');
-            break;
-          }
-
-          game.pendingAction.selection = {
-            playerCard: player.cards[message.playerCardIndex],
-            opponentCard: opponent.cards[message.opponentCardIndex],
-            playerCardIndex: message.playerCardIndex,
-            opponentId: message.opponentId,
-            opponentCardIndex: message.opponentCardIndex
-          };
-
-          send(ws, {
-            type: 'GUIDED_CARDS_PEEKED',
-            game: serializeGameForPlayer(game, message.playerId),
-            ...game.pendingAction.selection
-          });
-          break;
-        }
-
-        case 'COMPLETE_GUIDED_SWITCH': {
-          if (!assertPendingAction(ws, game, message.playerId, 'guidedSwitch')) break;
-
-          const selection = game.pendingAction.selection;
-          if (!selection) {
-            sendError(ws, 'Choose cards to inspect before completing the guided switch');
-            break;
-          }
-
-          const player = getPlayer(game, message.playerId);
-          const opponent = getPlayer(game, selection.opponentId);
-          if (
-            !player ||
-            !opponent ||
-            !isValidCardIndex(player, selection.playerCardIndex) ||
-            !isValidCardIndex(opponent, selection.opponentCardIndex)
-          ) {
-            sendError(ws, 'Selected cards are no longer available');
-            break;
-          }
-
-          if (isProtectedTarget(game, message.playerId, selection.opponentId)) {
-            sendError(ws, 'That player called Cabo, so their cards are protected');
-            break;
-          }
-
-          if (message.shouldSwitch) {
-            switchCards(player, opponent, selection);
-          }
-
-          completeTurn(game, message.playerId);
-          broadcastGame(message.gameCode, message.shouldSwitch ? 'CARDS_SWITCHED' : 'ACTION_COMPLETED', game);
-          break;
-        }
-
-        case 'MATCH_DISCARD': {
-          if (!game || game.state !== 'playing') {
-            sendError(ws, 'Game is not currently playing');
-            break;
-          }
-
-          const actor = getPlayer(game, message.playerId);
-          const target = getPlayer(game, message.targetPlayerId);
-          const topDiscard = game.discardPile[game.discardPile.length - 1];
-          if (!actor || !target || !topDiscard) {
-            sendError(ws, 'Cannot match the discard pile right now');
-            break;
-          }
-
-          if (!isValidCardIndex(target, message.targetCardIndex)) {
-            sendError(ws, 'Invalid target card');
-            break;
-          }
-
-          if (isProtectedTarget(game, message.playerId, message.targetPlayerId)) {
-            sendError(ws, 'That player called Cabo, so their cards are protected');
-            break;
-          }
-
-          const targetCard = target.cards[message.targetCardIndex];
-          const success = targetCard.value === topDiscard.value;
-          let resultMessage;
-
-          if (success && target.id === actor.id) {
-            const [discarded] = actor.cards.splice(message.targetCardIndex, 1);
-            game.discardPile.push(discarded);
-            resultMessage = `${actor.name} correctly discarded their own ${discarded.value}.`;
-          } else if (success) {
-            if (!isValidCardIndex(actor, message.giveCardIndex)) {
-              sendError(ws, 'Choose one of your cards to give them');
-              break;
-            }
-
-            const [discarded] = target.cards.splice(message.targetCardIndex, 1);
-            const [givenCard] = actor.cards.splice(message.giveCardIndex, 1);
-            target.cards.push(givenCard);
-            game.discardPile.push(discarded);
-            resultMessage = `${actor.name} correctly discarded ${target.name}'s ${discarded.value} and gave them a card.`;
-          } else {
-            const penaltyCard = drawFromDeck(game);
-            if (penaltyCard) {
-              actor.cards.push(penaltyCard);
-            }
-            resultMessage = `${actor.name} guessed wrong and took a penalty card.`;
-          }
-
-          if (success) refreshGuidedSelection(game);
-          broadcastGame(message.gameCode, 'MATCH_DISCARD_RESULT', game, {
-            playerId: message.playerId,
-            targetPlayerId: message.targetPlayerId,
-            success,
-            message: resultMessage
-          });
-          break;
-        }
-
-        case 'LEAVE_GAME': {
-          removeClientFromGame(ws, newDeck);
-          send(ws, { type: 'GAME_LEFT' });
-          break;
-        }
-
-        default:
-          sendError(ws, 'Unknown message type');
+      if (game.state !== 'lobby') {
+        throw new MoveError('Game already started');
       }
-    } catch (error) {
-      console.error('Error handling message:', error);
-      sendError(ws, 'Invalid message');
+
+      if (game.players.length >= 8) {
+        throw new MoveError('Game is full');
+      }
+
+      if (game.players.some((player) => player.name === message.playerName || player.id === message.playerId)) {
+        throw new MoveError('Player name already taken');
+      }
+
+      game.players.push({
+        id: message.playerId,
+        name: message.playerName,
+        isHost: false,
+        cards: [],
+        score: 0,
+        readyForRematch: false
+      });
+
+      return { type: 'GAME_JOINED' };
     }
-  });
 
-  ws.on('close', () => removeClientFromGame(ws, newDeck));
+    case 'START_GAME': {
+      if (game?.state !== 'lobby') {
+        throw new MoveError('Start a game from the lobby');
+      }
+
+      if (game.host !== message.playerId) {
+        throw new MoveError('Only the host can start the game');
+      }
+
+      if (game.players.length < 2) {
+        throw new MoveError('Need at least 2 players');
+      }
+
+      return startRound(game, newDeck);
+    }
+
+    case 'HIDE_CARDS': {
+      if (game?.state !== 'memorizing' || message.round !== game.round) {
+        throw new MoveError('The opening peek is over');
+      }
+      getPlayer(game, message.playerId).memorized = true;
+      return updateRoster(game, newDeck, 'GAME_UPDATED');
+    }
+
+    case 'PLAY_AGAIN': {
+      if (game?.state !== 'finished') {
+        throw new MoveError('Finish the current round first');
+      }
+      getPlayer(game, message.playerId).readyForRematch = true;
+      return updateRoster(game, newDeck, 'GAME_UPDATED');
+    }
+
+    case 'DRAW_CARD': {
+      assertCurrentPlayerTurn(game, message.playerId);
+
+      if (game.pendingAction) {
+        throw new MoveError('Resolve the pending action first');
+      }
+
+      if (game.drawnCard) {
+        throw new MoveError('Already drew a card this turn');
+      }
+
+      const card = drawFromDeck(game);
+      if (!card) {
+        throw new MoveError('No cards left to draw');
+      }
+
+      game.drawnCard = card;
+      return { type: 'CARD_DRAWN', playerId: message.playerId };
+    }
+
+    case 'REPLACE_CARD': {
+      assertCurrentPlayerTurn(game, message.playerId);
+
+      if (game.pendingAction || !game.drawnCard) {
+        throw new MoveError('Draw a card before replacing one');
+      }
+
+      const player = getPlayer(game, message.playerId);
+      if (!player || !isValidCardIndex(player, message.cardIndex)) {
+        throw new MoveError('Invalid card selection');
+      }
+
+      const oldCard = player.cards[message.cardIndex];
+      player.cards[message.cardIndex] = game.drawnCard;
+      game.discardPile.push(oldCard);
+      completeTurn(game, message.playerId);
+      return {
+        type: 'CARD_REPLACED',
+        playerId: message.playerId,
+        cardIndex: message.cardIndex
+      };
+    }
+
+    case 'DISCARD_DRAWN': {
+      assertCurrentPlayerTurn(game, message.playerId);
+
+      if (game.pendingAction || !game.drawnCard) {
+        throw new MoveError('Draw a card before discarding one');
+      }
+
+      const discardedCard = game.drawnCard;
+      const actionType = getActionType(discardedCard);
+      game.discardPile.push(discardedCard);
+      game.drawnCard = null;
+
+      if (!actionType) {
+        completeTurn(game, message.playerId);
+        return { type: 'CARD_DISCARDED' };
+      }
+
+      game.pendingAction = {
+        playerId: message.playerId,
+        type: actionType,
+        card: discardedCard,
+        selection: null
+      };
+      return { type: 'ACTION_PENDING' };
+    }
+
+    case 'SKIP_ACTION': {
+      if (!game?.pendingAction || game.pendingAction.playerId !== message.playerId) {
+        throw new MoveError('No action is waiting on you');
+      }
+
+      completeTurn(game, message.playerId);
+      return { type: 'ACTION_COMPLETED' };
+    }
+
+    case 'CALL_CABO': {
+      assertCurrentPlayerTurn(game, message.playerId);
+
+      if (game.drawnCard || game.pendingAction) {
+        throw new MoveError('Call Cabo before drawing');
+      }
+
+      if (game.caboCallerId) {
+        throw new MoveError('Cabo already called');
+      }
+
+      game.caboCallerId = message.playerId;
+      // Keep the original order even if the caller or another player disconnects.
+      game.finalTurns = game.players.slice(game.currentTurn + 1)
+        .concat(game.players.slice(0, game.currentTurn))
+        .map((player) => player.id);
+      return {
+        type: 'CABO_CALLED',
+        callerName: getPlayer(game, message.playerId)?.name || 'A player'
+      };
+    }
+
+    case 'PEEK_OWN_CARD': {
+      assertPendingAction(game, message.playerId, 'peekOwn');
+
+      const player = getPlayer(game, message.playerId);
+      if (!player || !isValidCardIndex(player, message.cardIndex)) {
+        throw new MoveError('Invalid card selection');
+      }
+
+      const card = player.cards[message.cardIndex];
+      completeTurn(game, message.playerId);
+      return {
+        type: 'CARD_PEEKED',
+        card,
+        cardIndex: message.cardIndex
+      };
+    }
+
+    case 'PEEK_OPPONENT_CARD': {
+      assertPendingAction(game, message.playerId, 'peekOpponent');
+
+      const opponent = getPlayer(game, message.opponentId);
+      if (!opponent || opponent.id === message.playerId || !isValidCardIndex(opponent, message.cardIndex)) {
+        throw new MoveError('Invalid opponent card selection');
+      }
+
+      if (isProtectedTarget(game, message.playerId, message.opponentId)) {
+        throw new MoveError('That player called Cabo, so their cards are protected');
+      }
+
+      const card = opponent.cards[message.cardIndex];
+      completeTurn(game, message.playerId);
+      return {
+        type: 'OPPONENT_CARD_PEEKED',
+        card,
+        cardIndex: message.cardIndex,
+        opponentId: message.opponentId
+      };
+    }
+
+    case 'SWITCH_CARDS': {
+      assertPendingAction(game, message.playerId, 'blindSwitch');
+
+      const player = getPlayer(game, message.playerId);
+      const opponent = getPlayer(game, message.opponentId);
+      if (
+        !player ||
+        !opponent ||
+        player === opponent ||
+        !isValidCardIndex(player, message.playerCardIndex) ||
+        !isValidCardIndex(opponent, message.opponentCardIndex)
+      ) {
+        throw new MoveError('Invalid card selection');
+      }
+
+      if (isProtectedTarget(game, message.playerId, message.opponentId)) {
+        throw new MoveError('That player called Cabo, so their cards are protected');
+      }
+
+      switchCards(player, opponent, message);
+      completeTurn(game, message.playerId);
+      return { type: 'CARDS_SWITCHED' };
+    }
+
+    case 'GUIDED_PEEK': {
+      assertPendingAction(game, message.playerId, 'guidedSwitch');
+      if (game.pendingAction.selection) {
+        throw new MoveError('Decide whether to switch the inspected cards');
+      }
+
+      const player = getPlayer(game, message.playerId);
+      const opponent = getPlayer(game, message.opponentId);
+      if (
+        !player ||
+        !opponent ||
+        player === opponent ||
+        !isValidCardIndex(player, message.playerCardIndex) ||
+        !isValidCardIndex(opponent, message.opponentCardIndex)
+      ) {
+        throw new MoveError('Invalid card selection');
+      }
+
+      if (isProtectedTarget(game, message.playerId, message.opponentId)) {
+        throw new MoveError('That player called Cabo, so their cards are protected');
+      }
+
+      game.pendingAction.selection = {
+        playerCard: player.cards[message.playerCardIndex],
+        opponentCard: opponent.cards[message.opponentCardIndex],
+        playerCardIndex: message.playerCardIndex,
+        opponentId: message.opponentId,
+        opponentCardIndex: message.opponentCardIndex
+      };
+
+      return {
+        type: 'GUIDED_CARDS_PEEKED',
+        ...game.pendingAction.selection
+      };
+    }
+
+    case 'COMPLETE_GUIDED_SWITCH': {
+      assertPendingAction(game, message.playerId, 'guidedSwitch');
+
+      const selection = game.pendingAction.selection;
+      if (!selection) {
+        throw new MoveError('Choose cards to inspect before completing the guided switch');
+      }
+
+      const player = getPlayer(game, message.playerId);
+      const opponent = getPlayer(game, selection.opponentId);
+      if (
+        !player ||
+        !opponent ||
+        !isValidCardIndex(player, selection.playerCardIndex) ||
+        !isValidCardIndex(opponent, selection.opponentCardIndex)
+      ) {
+        throw new MoveError('Selected cards are no longer available');
+      }
+
+      if (isProtectedTarget(game, message.playerId, selection.opponentId)) {
+        throw new MoveError('That player called Cabo, so their cards are protected');
+      }
+
+      if (message.shouldSwitch) {
+        switchCards(player, opponent, selection);
+      }
+
+      completeTurn(game, message.playerId);
+      return { type: message.shouldSwitch ? 'CARDS_SWITCHED' : 'ACTION_COMPLETED' };
+    }
+
+    case 'MATCH_DISCARD': {
+      if (!game || game.state !== 'playing') {
+        throw new MoveError('Game is not currently playing');
+      }
+
+      const actor = getPlayer(game, message.playerId);
+      const target = getPlayer(game, message.targetPlayerId);
+      const topDiscard = game.discardPile[game.discardPile.length - 1];
+      if (!actor || !target || !topDiscard) {
+        throw new MoveError('Cannot match the discard pile right now');
+      }
+
+      if (!isValidCardIndex(target, message.targetCardIndex)) {
+        throw new MoveError('Invalid target card');
+      }
+
+      if (isProtectedTarget(game, message.playerId, message.targetPlayerId)) {
+        throw new MoveError('That player called Cabo, so their cards are protected');
+      }
+
+      const targetCard = target.cards[message.targetCardIndex];
+      const success = targetCard.value === topDiscard.value;
+      let resultMessage;
+
+      if (success && target.id === actor.id) {
+        const [discarded] = actor.cards.splice(message.targetCardIndex, 1);
+        game.discardPile.push(discarded);
+        resultMessage = `${actor.name} correctly discarded their own ${discarded.value}.`;
+      } else if (success) {
+        if (!isValidCardIndex(actor, message.giveCardIndex)) {
+          throw new MoveError('Choose one of your cards to give them');
+        }
+
+        const [discarded] = target.cards.splice(message.targetCardIndex, 1);
+        const [givenCard] = actor.cards.splice(message.giveCardIndex, 1);
+        target.cards.push(givenCard);
+        game.discardPile.push(discarded);
+        resultMessage = `${actor.name} correctly discarded ${target.name}'s ${discarded.value} and gave them a card.`;
+      } else {
+        const penaltyCard = drawFromDeck(game);
+        if (penaltyCard) {
+          actor.cards.push(penaltyCard);
+        }
+        resultMessage = `${actor.name} guessed wrong and took a penalty card.`;
+      }
+
+      if (success) refreshGuidedSelection(game);
+      return {
+        type: 'MATCH_DISCARD_RESULT',
+        playerId: message.playerId,
+        targetPlayerId: message.targetPlayerId,
+        success,
+        message: resultMessage
+      };
+    }
+
+    case 'LEAVE_GAME':
+      return removePlayer(game, message.playerId, newDeck);
+
+    default:
+      throw new MoveError('Unknown message type');
+  }
+}
+
+function view(game, playerId, event, actorId) {
+  if (actorId !== playerId) {
+    if (event.type === 'GUIDED_CARDS_PEEKED') return null;
+    if (['CARD_PEEKED', 'OPPONENT_CARD_PEEKED'].includes(event.type)) event = { type: 'GAME_UPDATED' };
+  }
+  return { ...event, game: serializeGameForPlayer(game, playerId) };
 }
 
 function createServer({ port = 8080, newDeck = createDeck } = {}) {
-  const server = new WebSocket.Server({ port });
-  server.on('connection', (ws) => handleConnection(ws, newDeck));
+  const server = new WebSocket.Server({ port, maxPayload: 4096 });
+  const games = new Map();
+  const clients = new Map();
+  function broadcast(game, event, actorId) {
+    for (const [socket, seat] of clients) {
+      if (seat.game !== game) continue;
+      const payload = view(game, seat.playerId, event, actorId);
+      if (payload) send(socket, payload);
+    }
+  }
+  function leave(ws) {
+    const seat = clients.get(ws);
+    if (!seat) return;
+    clients.delete(ws);
+    const { game, playerId } = seat;
+    const event = removePlayer(game, playerId, newDeck);
+    if (game.players.length) broadcast(game, event, playerId);
+    else games.delete(game.code);
+  }
+  server.on('connection', (ws) => {
+    ws.on('error', () => ws.terminate());
+    ws.on('close', () => leave(ws));
+    ws.on('message', data => {
+      try {
+        const message = JSON.parse(data);
+        const { type, playerId, gameCode, playerName } = message;
+        const seat = clients.get(ws);
+        if (type === 'CREATE_GAME' || type === 'JOIN_GAME') {
+          if (seat || !validateEntry(message)) throw new MoveError('Enter a name and leave any existing game first');
+          if (type === 'CREATE_GAME') {
+            let code;
+            do { code = roomCode(); } while (games.has(code));
+            const game = createGame(code, playerId, playerName);
+            clients.set(ws, { game, playerId });
+            games.set(code, game);
+            return send(ws, view(game, playerId, { type: 'GAME_CREATED', gameCode: code }, playerId));
+          }
+        } else if (!seat || seat.playerId !== playerId || seat.game.code !== gameCode) {
+          throw new MoveError('You are not in this game');
+        }
+        if (type === 'LEAVE_GAME') {
+          leave(ws);
+          return send(ws, { type: 'GAME_LEFT' });
+        }
+        const game = games.get(gameCode);
+        const event = applyMove(game, message, newDeck);
+        if (type === 'JOIN_GAME') clients.set(ws, { game, playerId });
+        broadcast(game, event, playerId);
+      } catch (error) {
+        sendError(ws, error instanceof MoveError ? error.message : 'Invalid message');
+      }
+    });
+  });
   return server;
 }
 
@@ -784,4 +732,4 @@ if (require.main === module) {
   createServer().on('listening', () => console.log('Cabo WebSocket server running on ws://localhost:8080'));
 }
 
-module.exports = { createServer };
+module.exports = { createServer, roomCode, validateEntry, createGame, applyMove, MoveError, view };

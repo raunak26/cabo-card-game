@@ -8,6 +8,7 @@
     "@types/node": "^16.18.126",
     "@types/react": "^19.1.12",
     "@types/react-dom": "^19.1.9",
+    "@vercel/queue": "^0.12.1",
     "compression": "^1.8.1",
     "express": "^5.1.0",
     "helmet": "^8.1.0",

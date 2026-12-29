@@ -90,12 +90,15 @@ type MessageType =
 interface ServerMessage {
   type: MessageType;
   game?: Game;
+  token?: string;
   message?: string;
   card?: Card;
   callerName?: string;
 }
 
-const WS_URL = 'ws://localhost:8080';
+const WS_URL = process.env.NODE_ENV === 'development'
+  ? 'ws://localhost:8080'
+  : `wss://${window.location.host}/api/ws`;
 
 const getCardDisplay = (card: Card): string => `${card.value}${card.suit}`;
 
@@ -620,20 +623,36 @@ function CaboCardGame() {
 
   useEffect(() => {
     let retry: number;
+    let delay = 500;
+    let seat: { gameCode: string; token: string } | null = null;
     const connect = () => {
       const ws = new WebSocket(WS_URL);
       socket.current = ws;
-      ws.onopen = () => setConnected(true);
+      ws.onopen = () => {
+        if (seat) {
+          ws.send(JSON.stringify({ type: 'RESUME', ...seat, playerId }));
+        } else {
+          setConnected(true);
+        }
+      };
       ws.onclose = () => {
         setConnected(false);
-        setGame(null);
-        retry = window.setTimeout(connect, 3000);
+        if (!seat) setGame(null);
+        retry = window.setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 10000);
       };
       ws.onmessage = (event) => {
         const message: ServerMessage = JSON.parse(event.data);
+        if (message.token && message.game) {
+          seat = { gameCode: message.game.code, token: message.token };
+          delay = 500;
+          setConnected(true);
+        }
         if (message.game) setGame(message.game);
         switch (message.type) {
           case 'GAME_LEFT':
+            seat = null;
+            setConnected(true);
             setGame(null);
             break;
           case 'CARD_PEEKED':
@@ -656,16 +675,17 @@ function CaboCardGame() {
     return () => {
       window.clearTimeout(retry);
       if (socket.current) {
+        socket.current.onopen = null;
         socket.current.onclose = null;
         socket.current.onmessage = null;
         socket.current.close();
       }
       audio.current?.close();
     };
-  }, []);
+  }, [playerId]);
 
   const send: Send = (type, payload) => {
-    if (socket.current?.readyState !== WebSocket.OPEN) return;
+    if (!connected || socket.current?.readyState !== WebSocket.OPEN) return;
     setError('');
     setNotice('');
     socket.current.send(JSON.stringify({ type, gameCode: game?.code, ...payload, playerId }));
@@ -696,7 +716,8 @@ function CaboCardGame() {
       </span>
       <div className="suits" aria-hidden="true">♠ <span>♥</span> ♣ <span>♦</span></div>
     </footer>}
-    {(notice || (game && error)) && <button className="toast" onClick={() => {setNotice(''); setError('');}}>
+    {game && !connected ? <span className="toast" role="status">Reconnecting to your table…</span> :
+    (notice || (game && error)) && <button className="toast" onClick={() => {setNotice(''); setError('');}}>
       <span role="status">{error || notice}</span><Icon name="close" size={16}/>
     </button>}
     {popup && <Dialog onClose={close}>

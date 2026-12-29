@@ -1,0 +1,250 @@
+const { randomUUID } = require('node:crypto');
+const { WebSocketServer, WebSocket } = require('ws');
+const { roomCode, validateEntry, createGame, applyMove, MoveError, view } = require('./server');
+
+const TTL = 3600;
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const codePattern = /^[0-9A-Z]{6}$/;
+
+// Each worker follows the room's private log with its own cursor. A snapshot
+// contains everything needed to resume, even after older entries expire.
+class Room {
+  constructor(code, queue) {
+    this.topic = 'cabo1-' + code;
+    this.queue = queue;
+    this.group = randomUUID();
+    this.seats = new Set();
+    this.latest = null;
+    this.work = Promise.resolve();
+  }
+
+  run(fn) {
+    const result = this.work.then(fn);
+    this.work = result.catch(() => {});
+    return result;
+  }
+
+  async sync(proposalId) {
+    let committed = false;
+    let more;
+    do {
+      const updates = [];
+      const result = await this.queue.receive(this.topic, this.group, item => {
+        updates.push(item);
+      }, { limit: 10 });
+      more = result.ok && updates.length === 10;
+      for (const item of updates.sort((a, b) => a.version - b.version)) {
+        if (item.id === proposalId) committed = true;
+        if (item.version <= (this.latest?.version ?? 0)) continue;
+        this.latest = item;
+        for (const seat of this.seats) {
+          if (!member(item, seat)) {
+            seat.detach();
+            seat.send({ type: 'GAME_LEFT' });
+          } else if (item.event) {
+            const payload = view(item.game, seat.id, item.event, item.actor);
+            if (payload) seat.send(payload);
+          }
+        }
+      }
+    } while (more);
+    return committed;
+  }
+
+  async commit(change) {
+    await this.sync();
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const prev = this.latest;
+      const next = change(JSON.parse(JSON.stringify(prev)));
+      if (!next) return;
+      next.version = (prev?.version ?? 0) + 1;
+      next.id = randomUUID();
+      // Concurrent proposals for a version share an idempotency key. The queue
+      // deduplicates asynchronously: only act on the winner read back, not send().
+      await this.queue.send(this.topic, next, {
+        retentionSeconds: TTL, idempotencyKey: this.topic + '-' + next.version
+      });
+      for (let n = 0; n < 12; n++) {
+        if (await this.sync(next.id)) return;
+        if (this.latest !== prev) break;
+        await pause(100);
+      }
+      if (this.latest === prev) throw new Error('Room update timed out');
+    }
+    throw new MoveError('The table changed. Try again.');
+  }
+}
+
+function member(snapshot, seat) {
+  return snapshot?.sessions.find(s => s.id === seat.id && s.token === seat.token);
+}
+
+function remove(snapshot, id) {
+  snapshot.sessions = snapshot.sessions.filter(s => s.id !== id);
+  snapshot.actor = id;
+  snapshot.event = applyMove(snapshot.game, { type: 'LEAVE_GAME', playerId: id });
+}
+
+function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeoutMs = 75000 } = {}) {
+  const rooms = new Map();
+  const wss = new WebSocketServer({
+    server, maxPayload: 4096,
+    verifyClient: ({ origin, req }) => !origin || origin === 'https://' + req.headers.host
+  });
+
+  function schedule(room) {
+    if (room.timer || !room.seats.size) return;
+    room.timer = setTimeout(async () => {
+      try {
+        await room.run(async () => {
+          if (!room.seats.size) return;
+          await room.sync();
+          const now = Date.now();
+          if (now < room.nextHeartbeat) return;
+          room.nextHeartbeat = now + heartbeatMs;
+          await room.commit(state => {
+            if (!room.seats.size) return;
+            state.event = null;
+            for (const seat of room.seats) {
+              const session = member(state, seat);
+              if (session) session.seen = now;
+            }
+            for (const session of state.sessions) {
+              if (now - session.seen > timeoutMs) remove(state, session.id);
+            }
+            return state;
+          });
+        });
+      } catch (err) {
+        console.error('Room sync failed', err.name);
+        for (const seat of room.seats) seat.ws.close(1011, 'Reconnecting');
+      } finally {
+        room.timer = null;
+        schedule(room);
+      }
+    }, pollMs);
+    room.timer.unref();
+  }
+
+  wss.on('connection', ws => {
+    const seat = {
+      ws,
+      send(payload) {
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+      },
+      detach() {
+        const room = seat.room;
+        if (!room) return;
+        room.seats.delete(seat);
+        seat.room = null;
+        if (!room.seats.size && !room.pending) rooms.delete(room.code);
+      }
+    };
+
+    async function enter(message) {
+      const create = message.type === 'CREATE_GAME';
+      const resume = message.type === 'RESUME';
+      const code = create ? roomCode() : message.gameCode;
+      if (seat.room || typeof code !== 'string' || !codePattern.test(code) ||
+          (!resume && !validateEntry(message))) throw new MoveError('Invalid room or player');
+      seat.id = message.playerId;
+      seat.token = resume ? message.token : randomUUID();
+      let room = rooms.get(code);
+      if (!room) {
+        room = new Room(code, queue);
+        room.code = code;
+        room.pending = 0;
+        room.nextHeartbeat = Date.now() + heartbeatMs;
+        rooms.set(code, room);
+      }
+      room.pending++;
+      try {
+        await room.run(async () => {
+          await room.commit(state => {
+            const session = { id: seat.id, token: seat.token, seen: Date.now() };
+            if (create) {
+              if (state) throw new MoveError('Room code in use. Please try again.');
+              return { game: createGame(code, seat.id, message.playerName),
+                sessions: [session], actor: seat.id, event: { type: 'GAME_CREATED' } };
+            }
+            if (!state?.sessions.length) throw new MoveError('Game not found');
+            if (resume) {
+              const current = member(state, seat);
+              if (!current) throw new MoveError('This seat expired');
+              current.seen = session.seen;
+              state.event = null;
+            } else {
+              state.event = applyMove(state.game, message);
+              state.actor = seat.id;
+              state.sessions.push(session);
+            }
+            return state;
+          });
+          if (!member(room.latest, seat)) throw new MoveError('This seat expired');
+          if (ws.readyState !== WebSocket.OPEN) return;
+          seat.room = room;
+          room.seats.add(seat);
+          const type = create ? 'GAME_CREATED' : resume ? 'GAME_UPDATED' : 'GAME_JOINED';
+          seat.send({ ...view(room.latest.game, seat.id, { type }, seat.id), token: seat.token, gameCode: code });
+          schedule(room);
+        });
+      } finally {
+        room.pending--;
+        if (!room.seats.size && !room.pending) rooms.delete(code);
+      }
+    }
+
+    async function handle(message) {
+      if (['CREATE_GAME', 'JOIN_GAME', 'RESUME'].includes(message.type)) return enter(message);
+      const room = seat.room;
+      if (!room || message.playerId !== seat.id || message.gameCode !== room.code) {
+        throw new MoveError('You are not in this game');
+      }
+      const original = room.latest;
+      await room.run(() => room.commit(state => {
+        const session = member(state, seat);
+        if (!session) throw new MoveError('This seat expired');
+        if (message.type === 'LEAVE_GAME') {
+          remove(state, seat.id);
+        } else {
+          if (!['HIDE_CARDS', 'PLAY_AGAIN'].includes(message.type) &&
+              JSON.stringify(state.game) !== JSON.stringify(original.game)) {
+            throw new MoveError('The table changed. Check your cards and try again.');
+          }
+          session.seen = Date.now();
+          state.actor = seat.id;
+          state.event = applyMove(state.game, message);
+        }
+        return state;
+      }));
+    }
+
+    let busy = false;
+    ws.on('message', async data => {
+      if (busy) return seat.send({ type: 'ERROR', message: 'Wait for your last move to finish.' });
+      busy = true;
+      let message;
+      try {
+        message = JSON.parse(data);
+        await handle(message);
+      } catch (err) {
+        if (!(err instanceof MoveError)) console.error('Room request failed', err.name, err.statusCode);
+        if (message?.type === 'RESUME' && !(err instanceof MoveError)) {
+          ws.close(1011, 'Reconnecting');
+          return;
+        }
+        seat.send({
+          type: message?.type === 'RESUME' && err instanceof MoveError ? 'GAME_LEFT' : 'ERROR',
+          message: err instanceof MoveError ? err.message : 'Cannot update the table. Try again.'
+        });
+      } finally {
+        busy = false;
+      }
+    });
+    ws.on('close', seat.detach);
+    ws.on('error', () => ws.terminate());
+  });
+  return wss;
+}
+
+module.exports = { attachRooms };
