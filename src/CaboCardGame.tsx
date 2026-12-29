@@ -145,6 +145,7 @@ const paths = {
   leave: 'M9 3H5Q3 3 3 5v14q0 2 2 2h4m0-9h13m-6-6 6 6-6 6',
   close: 'M6 6l12 12M6 18 18 6',
   copy: 'M9 9h12v12H9ZM5 15H3V3h12v2',
+  link: 'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',
   check: 'm4 12 5 5L20 6',
   lock: 'M5 11h14v10H5ZM8 11V7a4 4 0 1 1 8 0v4m-4 4v2',
   cards: 'M10 6h11v15H10ZM7 18H4L2 4l11-2 .3 2',
@@ -158,17 +159,31 @@ function Icon({ name, size = 20 }: { name: keyof typeof paths; size?: number }) 
 
 const aliases = ['Lucky Fox', 'Red Jack', 'Clever Cat', 'Wild Ace', 'King Kiwi', 'Blue Jay', 'Jolly Joker', 'Queen Bee', 'Card Shark', 'Sneaky Pete'];
 
+function clearInvite() {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has('room')) return;
+  url.searchParams.delete('room');
+  window.history.replaceState(window.history.state, '', url);
+}
+
 function Menu({ send, connected, error, clearError }: {
   send: Send; connected: boolean; error: string; clearError: () => void;
 }) {
+  const [invite, setInvite] = useState(() => {
+    const room = new URLSearchParams(window.location.search).get('room');
+    if (room === null) return null;
+    return /^[a-z0-9]{6}$/i.test(room) ? room.toUpperCase() : '';
+  });
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
-  const [joining, setJoining] = useState(false);
-  const [hint, setHint] = useState('');
+  const [joining, setJoining] = useState(invite !== null);
+  const [hint, setHint] = useState(invite === '' ? 'Invalid room link. Enter the room code instead.' : '');
   const nameField = useRef<HTMLInputElement>(null);
   const codeField = useRef<HTMLInputElement>(null);
 
   function changeMode(join: boolean) {
+    clearInvite();
+    setInvite(null);
     setJoining(join);
     setHint('');
     clearError();
@@ -180,12 +195,12 @@ function Menu({ send, connected, error, clearError }: {
     if (!name.trim()) {
       setHint('Choose a name or roll the dice for one.');
       nameField.current?.focus();
-    } else if (joining && code.length !== 6) {
+    } else if (joining && !invite && code.length !== 6) {
       setHint('Enter the six-character room code.');
       codeField.current?.focus();
     } else if (connected) {
       clearError();
-      send(joining ? 'JOIN_GAME' : 'CREATE_GAME', { playerName: name.trim(), gameCode: joining ? code : undefined });
+      send(joining ? 'JOIN_GAME' : 'CREATE_GAME', { playerName: name.trim(), gameCode: joining ? invite || code : undefined });
     }
   }
   function rollName() {
@@ -198,7 +213,8 @@ function Menu({ send, connected, error, clearError }: {
     <TableArt/>
     <section className="welcome">
       <h1><Logo/></h1>
-      <p className="tagline">Remember your cards. Lowest score wins.</p>
+      <p className="tagline">{invite ? <>You’re invited to room <strong className="invite-code">{invite}</strong></> :
+        'Remember your cards. Lowest score wins.'}</p>
       <form className="entry" onSubmit={submit} onChange={() => {setHint(''); clearError();}}>
         <label htmlFor="player">Your name</label>
         <div className="field">
@@ -209,7 +225,7 @@ function Menu({ send, connected, error, clearError }: {
             <Icon name="dice" size={24}/>
           </button>
         </div>
-        {joining && <div className="join-field">
+        {joining && !invite && <div className="join-field">
           <label htmlFor="code">Room code</label>
           <div className="field">
             <Icon name="cards"/>
@@ -223,7 +239,7 @@ function Menu({ send, connected, error, clearError }: {
           {joining ? 'Join room' : 'Create room'} <Icon name="arrow" size={22}/>
         </button>
         <button className={joining ? 'link' : 'btn secondary'} type="button" onClick={() => changeMode(!joining)}>
-          <Icon name={joining ? 'back' : 'join'}/>{joining ? 'Back to create room' : 'Join with code'}
+          <Icon name={joining ? 'back' : 'join'}/>{invite ? 'Back to menu' : joining ? 'Back to create room' : 'Join with code'}
         </button>
       </form>
       <div className="meta"><Icon name="group" size={18}/>2–8 players<span/><Icon name="cards" size={17}/>52 cards</div>
@@ -231,27 +247,48 @@ function Menu({ send, connected, error, clearError }: {
   </main>;
 }
 
-function RoomCode({ code, large = false }: { code: string; large?: boolean }) {
-  const [status, setStatus] = useState('');
+function useCopy(keepManual = false) {
+  const [status, setStatus] = useState<'idle' | 'copied' | 'manual'>('idle');
   useEffect(() => {
-    if (!status) return;
-    const timeout = window.setTimeout(() => setStatus(''), 2400);
+    if (status === 'idle' || (keepManual && status === 'manual')) return;
+    const timeout = window.setTimeout(() => setStatus('idle'), 2400);
     return () => window.clearTimeout(timeout);
-  }, [status]);
-  const copy = async () => {
+  }, [status, keepManual]);
+  async function copy(text: string) {
     try {
-      await navigator.clipboard.writeText(code);
-      setStatus('Copied!');
+      await navigator.clipboard.writeText(text);
+      setStatus('copied');
     } catch {
-      setStatus('Select the code to copy');
+      setStatus('manual');
     }
-  };
+  }
+  return { status, copy };
+}
+
+function RoomCode({ code, large = false }: { code: string; large?: boolean }) {
+  const { status, copy } = useCopy();
   return <div className={`room-code ${large ? 'large' : ''}`}>
     <span className="eyebrow">Room code</span>
-    <button onClick={copy} aria-label={`Copy room code ${code}`} title="Copy room code">
-      <strong>{code}</strong><Icon name={status === 'Copied!' ? 'check' : 'copy'} size={large ? 24 : 16}/>
+    <button onClick={() => copy(code)} aria-label={`Copy room code ${code}`} title="Copy room code">
+      <strong>{code}</strong><Icon name={status === 'copied' ? 'check' : 'copy'} size={large ? 24 : 16}/>
     </button>
-    {status && <span role="status">{status}</span>}
+    {status !== 'idle' && <span role="status">{status === 'copied' ? 'Copied!' : 'Select the code to copy'}</span>}
+  </div>;
+}
+
+function RoomInvite({ code }: { code: string }) {
+  const { status, copy } = useCopy(true);
+  const link = new URL(`/?room=${code}`, window.location.origin).href;
+  return <div className="room-invite">
+    <RoomCode code={code} large/>
+    <button className="btn secondary" onClick={() => copy(link)} aria-live="polite">
+      <Icon name={status === 'copied' ? 'check' : 'link'}/>
+      {status === 'copied' ? 'Link copied!' : 'Copy room link'}
+    </button>
+    {status === 'manual' && <label className="manual-link">
+      Select and copy this room link:
+      <input readOnly value={link} onFocus={event => event.currentTarget.select()}/>
+    </label>}
   </div>;
 }
 
@@ -268,8 +305,8 @@ function Lobby({ game, me, send }: ScreenProps) {
     <TableArt/>
     <section className="room">
       <h1>Game lobby</h1>
-      <p>Share the code with friends to bring them to the table.</p>
-      <RoomCode code={game.code} large/>
+      <p>Invite friends with a link or share the room code.</p>
+      <RoomInvite code={game.code}/>
       <div className="roster-heading"><strong>Players</strong><span>{count} / 8</span></div>
       <ul className="roster">
         {game.players.map((player,i) => <li key={player.id}>
@@ -650,6 +687,9 @@ function CaboCardGame() {
         }
         if (message.game) setGame(message.game);
         switch (message.type) {
+          case 'GAME_JOINED':
+            clearInvite();
+            break;
           case 'GAME_LEFT':
             seat = null;
             setConnected(true);

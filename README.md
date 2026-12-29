@@ -38,8 +38,10 @@ npm start
 The development client connects to `ws://localhost:8080`.
 
 ## Online play
-Open [Cabo](https://cabo-card-game-nine.vercel.app), create a room and send
-friends the six-character code. Everyone should use the same site. Keep the
+Open [Cabo](https://cabo-card-game-nine.vercel.app), create a room and select
+**Copy room link** in the lobby. Friends can open the link, choose a nickname
+and select **Join room**. They can also enter the six-character room code
+manually on the same site. Invite links only work before the game starts. Keep the
 tab open to keep your seat; choose Leave to exit immediately.
 
 Production uses a same-origin secure WebSocket at `/api/ws` on Vercel Fluid

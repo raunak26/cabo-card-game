@@ -118,6 +118,7 @@ footer { padding-block: 22px 29px; }
   font-weight: 550;
   letter-spacing: -.023em;
 }
+.invite-code { letter-spacing: .06em; white-space: nowrap; border-bottom: 3px solid var(--gold); }
 .entry {
   width: min(100%, 370px);
   display: grid;
@@ -241,18 +242,31 @@ input::placeholder { color: #817868; font-weight: 450; letter-spacing: -.01em; }
 .room-code { display: inline-flex; align-items: center; gap: 13px; position: relative; }
 .topbar > .room-code { position: absolute; left: 50%; transform: translateX(-50%); }
 .room-code strong { user-select: all; font-weight: 850; letter-spacing: .11em; font-size: 1.05rem; }
-.room-code.large {
-  justify-content: center;
-  flex-direction: column;
-  gap: 4px;
+.room-invite {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 16px;
+  align-items: center;
   border: 2px dashed #a69b85;
-  padding: 18px 28px;
+  padding: 18px 22px;
   margin: 25px 0;
-  width: 100%;
   border-radius: 15px;
 }
-.large strong { font-size: clamp(1.9rem, 5vw, 2.65rem); }
-.large button { gap: 16px; }
+.room-code.large { flex-direction: column; gap: 4px; }
+.large strong { font-size: 2.15rem; }
+.room-invite .btn { min-width: 184px; padding-inline: 14px; }
+.manual-link { grid-column: 1 / -1; margin: 0; text-align: left; }
+.manual-link input {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px;
+  border: var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  font-size: 1rem;
+  font-weight: 500;
+}
 .room-code [role=status] { position: absolute; background: var(--ink); color: var(--card); padding: 4px 10px; top: 100%; font-size: .85rem; border-radius: 6px; white-space: nowrap; z-index: 2; }
 .roster-heading { display: flex; justify-content: space-between; margin-bottom: 12px; }
 .roster-heading span { color: var(--quiet); font-weight: 700; }
@@ -461,7 +475,7 @@ dialog::backdrop { background: #1f1a12a1; }
 @media (min-width: 661px) and (max-height: 820px) {
   .app:has(.waiting) .topbar { padding-block: 12px; }
   .waiting { padding-block: 8px 24px; }
-  .room-code.large { margin-block: 16px; padding: 10px; }
+  .room-invite { margin-block: 16px; padding: 10px; }
   .roster li, .results li { padding-block: 8px; }
   .room > .btn { margin-top: 16px; }
 }
@@ -526,7 +540,7 @@ dialog::backdrop { background: #1f1a12a1; }
   .room h1 { font-size: 2.45rem; }
   .room-code strong { font-size: .95rem; }
   .room-code.large strong { font-size: 1.8rem; }
-  .room-code.large { padding: 12px; margin: 18px 0; }
+  .room-invite { padding: 14px; margin: 18px 0; }
   .roster { grid-template-columns: 1fr; gap: 6px; }
   .roster li { padding: 8px 12px; }
   .results li { grid-template-columns: 20px 1fr auto; gap: 4px 8px; }
@@ -567,6 +581,9 @@ dialog::backdrop { background: #1f1a12a1; }
   .action-area .row { gap: 10px; }
   .action-area .btn { font-size: .9rem; padding: 10px 14px; }
   .action-area .btn svg { display: none; }
+}
+@media (max-width: 525px) {
+  .room-invite { grid-template-columns: minmax(0, 1fr); gap: 12px; padding-bottom: 18px; }
 }
 @media (max-width: 374px) {
   .play-area:has(.fresh) .mine .hand-grid { --size: 43px; }
