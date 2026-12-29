@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Logo, TableArt } from './DeckArt';
 
-// Types
 interface Card {
   suit: '♠' | '♥' | '♦' | '♣';
   value: 'A' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | '10' | 'J' | 'Q' | 'K';
@@ -10,1013 +10,709 @@ interface Player {
   id: string;
   name: string;
   isHost: boolean;
-  cards: Card[];
+  cards: Array<Card | null>;
   score: number;
-  canSeeCorners: boolean;
+  memorized?: boolean;
+  readyForRematch: boolean;
+}
+
+type PendingActionType = 'peekOwn' | 'peekOpponent' | 'blindSwitch' | 'guidedSwitch';
+
+interface PendingAction {
+  playerId: string;
+  type: PendingActionType;
+  card: Card;
+  selection: GuidedPeek | null;
 }
 
 interface Game {
   code: string;
   host: string;
   players: Player[];
-  state: 'lobby' | 'playing' | 'finished';
+  results: Array<{ id: string; name: string; cards: Card[]; score: number; rank: number }>;
+  state: 'lobby' | 'memorizing' | 'playing' | 'finished';
   currentTurn: number;
-  deck: Card[];
+  deck: Array<Card | null>;
   discardPile: Card[];
   round: number;
   drawnCard: Card | null;
   currentPlayerId: string | null;
   caboCallerId: string | null;
-  turnsAfterCabo: number;
+  caboTurnsRemaining: number;
+  pendingAction: PendingAction | null;
 }
 
-interface GameState {
-  screen: 'menu' | 'lobby' | 'game' | 'game-over';
-  playerName: string;
-  gameCode: string;
-  playerId: string | null;
-  isHost: boolean;
-  currentGame: Game | null;
-  selectedCard: number | null;
-  drawnCard: Card | null;
-  peekedCards: Map<string, Card>;
-  showSpecialPowerMenu: boolean;
+interface GuidedPeek {
+  playerCard: Card;
+  opponentCard: Card;
+  playerCardIndex: number;
+  opponentId: string;
+  opponentCardIndex: number;
 }
 
-type MessageType = 
-  | 'CREATE_GAME' 
-  | 'JOIN_GAME' 
-  | 'START_GAME' 
+type MessageType =
+  | 'CREATE_GAME'
+  | 'JOIN_GAME'
+  | 'START_GAME'
+  | 'HIDE_CARDS'
+  | 'PLAY_AGAIN'
   | 'DRAW_CARD'
-  | 'TAKE_DISCARD'
   | 'REPLACE_CARD'
   | 'DISCARD_DRAWN'
   | 'CALL_CABO'
   | 'PEEK_OWN_CARD'
   | 'PEEK_OPPONENT_CARD'
   | 'SWITCH_CARDS'
-  | 'GAME_ACTION' 
-  | 'LEAVE_GAME' 
-  | 'GAME_CREATED' 
-  | 'GAME_JOINED' 
+  | 'GUIDED_PEEK'
+  | 'COMPLETE_GUIDED_SWITCH'
+  | 'SKIP_ACTION'
+  | 'MATCH_DISCARD'
+  | 'LEAVE_GAME'
+  | 'GAME_CREATED'
+  | 'GAME_JOINED'
   | 'GAME_STARTED'
+  | 'GAME_UPDATED'
   | 'CARD_DRAWN'
   | 'CARD_REPLACED'
   | 'CARD_DISCARDED'
+  | 'ACTION_PENDING'
+  | 'ACTION_COMPLETED'
   | 'CABO_CALLED'
   | 'CARD_PEEKED'
   | 'OPPONENT_CARD_PEEKED'
+  | 'GUIDED_CARDS_PEEKED'
   | 'CARDS_SWITCHED'
+  | 'MATCH_DISCARD_RESULT'
   | 'GAME_LEFT'
   | 'PLAYER_LEFT'
   | 'ERROR';
 
 interface ServerMessage {
   type: MessageType;
-  gameCode?: string;
   game?: Game;
   message?: string;
-  playerName?: string;
-  playerId?: string;
-  drawnCard?: Card;
   card?: Card;
-  cardIndex?: number;
-  opponentId?: string;
   callerName?: string;
 }
 
-// Configuration for WebSocket connection
 const WS_URL = 'ws://localhost:8080';
 
-// Real WebSocket wrapper
-class RealWebSocket {
-  private ws: WebSocket | null = null;
-  public onmessage: ((event: { data: string }) => void) | null = null;
-  private messageQueue: string[] = [];
-
-  constructor() {
-    this.connect();
-  }
-
-  private connect(): void {
-    try {
-      this.ws = new WebSocket(WS_URL);
-      
-      this.ws.onopen = () => {
-        console.log('Connected to server');
-        while (this.messageQueue.length > 0) {
-          const msg = this.messageQueue.shift();
-          if (msg && this.ws) {
-            this.ws.send(msg);
-          }
-        }
-      };
-
-      this.ws.onmessage = (event) => {
-        if (this.onmessage) {
-          this.onmessage({ data: event.data });
-        }
-      };
-
-      this.ws.onerror = (error) => {
-        console.error('WebSocket error:', error);
-      };
-
-      this.ws.onclose = () => {
-        console.log('Disconnected from server');
-        setTimeout(() => this.connect(), 3000);
-      };
-    } catch (error) {
-      console.error('Failed to connect to WebSocket server:', error);
-    }
-  }
-
-  send(data: string): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(data);
-    } else {
-      this.messageQueue.push(data);
-    }
-  }
-}
-
-// Utility functions
-const getCardDisplay = (card: Card): string => {
-  return card.value + card.suit;
-};
+const getCardDisplay = (card: Card): string => `${card.value}${card.suit}`;
 
 const getCardValue = (card: Card): number => {
   switch (card.value) {
-    case 'A': return 1;
-    case 'J': return 11;
-    case 'Q': return 12;
-    case 'K': return card.suit === '♥' || card.suit === '♦' ? -1 : 13;
-    default: return parseInt(card.value);
+    case 'A':
+      return 1;
+    case 'J':
+      return 11;
+    case 'Q':
+      return 12;
+    case 'K':
+      return card.suit === '♥' || card.suit === '♦' ? -1 : 13;
+    default:
+      return Number.parseInt(card.value, 10);
   }
 };
 
-const isRedCard = (card: Card): boolean => {
-  return card.suit === '♥' || card.suit === '♦';
+const isRedCard = (card: Card): boolean => card.suit === '♥' || card.suit === '♦';
+
+const getActionType = (card: Card | null): PendingActionType | null => {
+  if (!card) return null;
+  if (card.value === '7' || card.value === '8') return 'peekOwn';
+  if (card.value === '9' || card.value === '10') return 'peekOpponent';
+  if (card.value === 'J' || card.value === 'Q') return 'blindSwitch';
+  if (card.value === 'K' && !isRedCard(card)) return 'guidedSwitch';
+  return null;
 };
 
-const hasSpecialPower = (card: Card): boolean => {
-  return ['6', '7', '8', '9', '10', 'J', 'Q', 'K'].includes(card.value);
+type Send = (type: MessageType, payload?: Record<string, unknown>) => void;
+type ScreenProps = { game: Game; me: Player; send: Send };
+type Popup = 'rules' | 'leave' | 'cabo' | null;
+
+const paths = {
+  book: 'M12 6C9 4 5 4 2 5v14c3-1 7-1 10 1 3-2 7-2 10-1V5c-3-1-7-1-10 1v14',
+  user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2',
+  group: 'M14 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6M17 5a3 3 0 0 1 0 6m2 4q3 1 3 5',
+  sound: 'M3 9h4l5-5v16l-5-5H3ZM16 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14',
+  muted: 'M3 9h4l5-5v16l-5-5H3ZM16 9l6 6m0-6-6 6',
+  dice: 'M6 3h12q3 0 3 3v12q0 3-3 3H6q-3 0-3-3V6q0-3 3-3ZM7.5 7.5h.1m8.9 0h.1m-4.6 4.5h.1m-4.6 4.5h.1m8.9 0h.1',
+  arrow: 'M4 12h16m-7-7 7 7-7 7',
+  back: 'M20 12H4m7-7-7 7 7 7',
+  join: 'M15 3h4q2 0 2 2v14q0 2-2 2h-4M2 12h13M9 6l6 6-6 6',
+  leave: 'M9 3H5Q3 3 3 5v14q0 2 2 2h4m0-9h13m-6-6 6 6-6 6',
+  close: 'M6 6l12 12M6 18 18 6',
+  copy: 'M9 9h12v12H9ZM5 15H3V3h12v2',
+  check: 'm4 12 5 5L20 6',
+  lock: 'M5 11h14v10H5ZM8 11V7a4 4 0 1 1 8 0v4m-4 4v2',
+  cards: 'M10 6h11v15H10ZM7 18H4L2 4l11-2 .3 2',
 };
+function Icon({ name, size = 20 }: { name: keyof typeof paths; size?: number }) {
+  return <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none"
+    stroke="currentColor" strokeWidth={name === 'dice' ? 2.3 : 1.9} strokeLinecap="round" strokeLinejoin="round">
+    <path d={paths[name]}/>
+  </svg>;
+}
 
-// Components
-const MenuScreen: React.FC<{
-  onCreateGame: (name: string) => void;
-  onJoinGame: (name: string, code: string) => void;
-}> = ({ onCreateGame, onJoinGame }) => {
-  const [playerName, setPlayerName] = useState('');
-  const [gameCode, setGameCode] = useState('');
-  const [showJoin, setShowJoin] = useState(false);
+const aliases = ['Lucky Fox', 'Red Jack', 'Clever Cat', 'Wild Ace', 'King Kiwi', 'Blue Jay', 'Jolly Joker', 'Queen Bee', 'Card Shark', 'Sneaky Pete'];
 
-  const handleCreateGame = () => {
-    if (!playerName.trim()) {
-      alert('Please enter your name');
-      return;
+function Menu({ send, connected, error, clearError }: {
+  send: Send; connected: boolean; error: string; clearError: () => void;
+}) {
+  const [name, setName] = useState('');
+  const [code, setCode] = useState('');
+  const [joining, setJoining] = useState(false);
+  const [hint, setHint] = useState('');
+  const nameField = useRef<HTMLInputElement>(null);
+  const codeField = useRef<HTMLInputElement>(null);
+
+  function changeMode(join: boolean) {
+    setJoining(join);
+    setHint('');
+    clearError();
+    if (join && name.trim()) requestAnimationFrame(() => codeField.current?.focus());
+    else nameField.current?.focus();
+  }
+  function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (!name.trim()) {
+      setHint('Choose a name or roll the dice for one.');
+      nameField.current?.focus();
+    } else if (joining && code.length !== 6) {
+      setHint('Enter the six-character room code.');
+      codeField.current?.focus();
+    } else if (connected) {
+      clearError();
+      send(joining ? 'JOIN_GAME' : 'CREATE_GAME', { playerName: name.trim(), gameCode: joining ? code : undefined });
     }
-    onCreateGame(playerName.trim());
-  };
+  }
+  function rollName() {
+    const options = aliases.filter((alias) => alias !== name);
+    setName(options[Math.floor(Math.random() * options.length)]);
+    setHint('');
+    clearError();
+  }
+  return <main className="home">
+    <TableArt/>
+    <section className="welcome">
+      <h1><Logo/></h1>
+      <p className="tagline">Remember your cards. Lowest score wins.</p>
+      <form className="entry" onSubmit={submit} onChange={() => {setHint(''); clearError();}}>
+        <label htmlFor="player">Your name</label>
+        <div className="field">
+          <Icon name="user" size={21}/>
+          <input ref={nameField} id="player" value={name} onChange={e => setName(e.target.value)}
+            placeholder="Enter a nickname" autoComplete="off" maxLength={20}/>
+          <button className="roll" type="button" onClick={rollName} title="Random nickname" aria-label="Random nickname">
+            <Icon name="dice" size={24}/>
+          </button>
+        </div>
+        {joining && <div className="join-field">
+          <label htmlFor="code">Room code</label>
+          <div className="field">
+            <Icon name="cards"/>
+            <input ref={codeField} id="code" value={code} autoComplete="off" autoCapitalize="characters"
+              onChange={e => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,6))}
+              placeholder="6-character code"/>
+          </div>
+        </div>}
+        {(hint || error) && <p className="error" role="alert">{hint || error}</p>}
+        <button type="submit" className="btn primary" disabled={!connected}>
+          {joining ? 'Join room' : 'Create room'} <Icon name="arrow" size={22}/>
+        </button>
+        <button className={joining ? 'link' : 'btn secondary'} type="button" onClick={() => changeMode(!joining)}>
+          <Icon name={joining ? 'back' : 'join'}/>{joining ? 'Back to create room' : 'Join with code'}
+        </button>
+      </form>
+      <div className="meta"><Icon name="group" size={18}/>2–8 players<span/><Icon name="cards" size={17}/>52 cards</div>
+    </section>
+  </main>;
+}
 
-  const handleJoinGame = () => {
-    if (!playerName.trim() || !gameCode.trim()) {
-      alert('Please enter your name and game code');
-      return;
+function RoomCode({ code, large = false }: { code: string; large?: boolean }) {
+  const [status, setStatus] = useState('');
+  useEffect(() => {
+    if (!status) return;
+    const timeout = window.setTimeout(() => setStatus(''), 2400);
+    return () => window.clearTimeout(timeout);
+  }, [status]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setStatus('Copied!');
+    } catch {
+      setStatus('Select the code to copy');
     }
-    onJoinGame(playerName.trim(), gameCode.trim().toUpperCase());
   };
+  return <div className={`room-code ${large ? 'large' : ''}`}>
+    <span className="eyebrow">Room code</span>
+    <button onClick={copy} aria-label={`Copy room code ${code}`} title="Copy room code">
+      <strong>{code}</strong><Icon name={status === 'Copied!' ? 'check' : 'copy'} size={large ? 24 : 16}/>
+    </button>
+    {status && <span role="status">{status}</span>}
+  </div>;
+}
 
-  return (
-    <div className="card menu-screen" style={{ textAlign: 'center' }}>
-      <h2 style={{ marginBottom: '30px', color: '#4a5568' }}>Welcome to Cabo!</h2>
-      
-      <div style={{ margin: '20px 0' }}>
-        <label style={{ display: 'block', marginBottom: '10px', fontWeight: 'bold', color: '#2d3748' }}>
-          Enter Your Name:
-        </label>
-        <input
-          type="text"
-          value={playerName}
-          onChange={(e) => setPlayerName(e.target.value)}
-          placeholder="Your name"
-          maxLength={20}
-          style={{
-            width: '100%',
-            maxWidth: '300px',
-            padding: '15px',
-            border: '2px solid #e2e8f0',
-            borderRadius: '10px',
-            fontSize: '16px'
-          }}
-        />
-      </div>
-      
-      <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap', margin: '20px 0' }}>
-        <button onClick={handleCreateGame}>Create New Game</button>
-        <button onClick={() => setShowJoin(true)}>Join Game</button>
-      </div>
+function Avatar({ index }: { index: number }) {
+  return <span className={`avatar color-${index}`} aria-hidden="true">
+    <img src="/mark.svg" alt=""/>
+  </span>;
+}
 
-      {showJoin && (
-        <div>
-          <div style={{ margin: '20px 0' }}>
-            <label style={{ display: 'block', marginBottom: '10px', fontWeight: 'bold', color: '#2d3748' }}>
-              Game Code:
-            </label>
-            <input
-              type="text"
-              value={gameCode}
-              onChange={(e) => setGameCode(e.target.value)}
-              placeholder="Enter game code"
-              maxLength={6}
-              style={{
-                width: '100%',
-                maxWidth: '300px',
-                padding: '15px',
-                border: '2px solid #e2e8f0',
-                borderRadius: '10px',
-                fontSize: '16px'
-              }}
-            />
-          </div>
-          <button onClick={handleJoinGame}>Join Game</button>
-        </div>
-      )}
+function Lobby({ game, me, send }: ScreenProps) {
+  const host = game.host === me.id;
+  const count = game.players.length;
+  return <main className="waiting">
+    <TableArt/>
+    <section className="room">
+      <h1>Game lobby</h1>
+      <p>Share the code with friends to bring them to the table.</p>
+      <RoomCode code={game.code} large/>
+      <div className="roster-heading"><strong>Players</strong><span>{count} / 8</span></div>
+      <ul className="roster">
+        {game.players.map((player,i) => <li key={player.id}>
+          <Avatar index={i}/><strong className="truncate">{player.name}</strong>
+          {player.id === me.id && <small>You</small>}{player.isHost && <b>Host</b>}
+        </li>)}
+        {count < 8 && <li className="empty-seat"><span/>Waiting for players</li>}
+      </ul>
+      {host ? <button className="btn primary" disabled={count < 2} onClick={() => send('START_GAME')}>
+        {count < 2 ? 'Waiting for one more player' : 'Start game'}<Icon name="arrow"/>
+      </button> : <p className="wait-note" role="status">Waiting for the host to start</p>}
+    </section>
+  </main>;
+}
 
-      <div style={{ background: '#f7fafc', padding: '20px', borderRadius: '10px', margin: '20px 0' }}>
-        <h3 style={{ marginBottom: '15px', color: '#2d3748' }}>Card Values & Powers</h3>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '10px', fontSize: '14px' }}>
-          <div><strong>Values:</strong> A=1, 2-10=face, J=11, Q=12, K=13, Red K=-1</div>
-          <div><strong>6,7:</strong> Look at your own card</div>
-          <div><strong>8,9:</strong> Look at opponent's card</div>
-          <div><strong>10,J:</strong> Blind switch with opponent</div>
-          <div><strong>Q,Black K:</strong> Look & choose to switch</div>
-        </div>
+function Rules() {
+  return <div className="rules">
+    <h2 id="popup-title">How to play</h2>
+    <p>Finish with the lowest total. Tied players share the win.</p>
+    <h3>On your turn</h3>
+    <p>Memorize your top two cards once, then hide them. Play starts when everyone is ready. Cards in your hand stay face down, even after a swap.</p>
+    <p>Draw from the deck, then swap your draw for one of your cards or discard it for its action. You can’t do both. Peeks are private and temporary.</p>
+    <dl>
+      <dt>7, 8</dt><dd>Peek at one of your cards.</dd>
+      <dt>9, 10</dt><dd>Peek at an opponent’s card.</dd>
+      <dt>J, Q</dt><dd>Swap with an opponent without looking.</dd>
+      <dt>K ♠ ♣</dt><dd>Look at both cards, then decide whether to swap.</dd>
+    </dl>
+    <h3>Match at any time</h3>
+    <p>Choose Match, then select a card of the same rank as the top discard. Ignore suit and color. Match someone else’s card and give them one of yours. Guess wrong and take an extra hidden card.</p>
+    <h3>Calling Cabo</h3>
+    <p>Call before you draw. Your hand is protected. Finish your turn, then everyone else gets one last turn before the reveal.</p>
+    <h3>Scoring</h3>
+    <p>A = 1. Numbers score face value. J = 11, Q = 12, black K = 13, <strong className="red">red K = −1</strong>.</p>
+  </div>;
+}
+
+interface Pick { playerId: string; index: number }
+
+function CardFace({ card }: { card: Card | null }) {
+  if (!card) return <span className="playing-card back" aria-hidden="true"/>;
+  return <span className={`playing-card face ${isRedCard(card) ? 'red' : ''}`} aria-hidden="true">
+    <span>{card.value}</span><b>{card.suit}</b><span>{card.value}</span>
+  </span>;
+}
+
+function OpeningPeek({ game, me, send }: ScreenProps) {
+  const ready = game.players.filter(player => player.memorized).length;
+  return <main className="waiting">
+    <TableArt/>
+    <section className="room opening">
+      <span className="eyebrow">Round {game.round} · Private peek</span>
+      <h1>{me.memorized ? 'Cards hidden' : 'Memorize your cards'}</h1>
+      <p>{me.memorized ? 'Waiting for everyone to hide their cards.' :
+        'Remember the top two and where they are. You only get one look.'}</p>
+      <div className="hand-grid">
+        {me.cards.map((card, i) => <div key={i} role="img"
+          aria-label={`${i < 2 ? 'Top' : 'Bottom'} ${i % 2 ? 'right' : 'left'}: ${card ? getCardDisplay(card) : 'face down'}`}>
+          <CardFace card={card}/>
+        </div>)}
       </div>
-      
-      <div style={{ background: '#e6fffa', padding: '15px', borderRadius: '10px', fontSize: '14px', color: '#234e52' }}>
-        <strong>🌐 Multiplayer Ready!</strong> Create a game and share the code with friends.
-        <div style={{ marginTop: '10px', fontSize: '12px' }}>
-          💡 <strong>How to play:</strong> Open this game in different browsers/tabs, use the same game code to join!
-        </div>
-        <div style={{ marginTop: '5px', fontSize: '12px', color: '#2c7a7b' }}>
-          ⚙️ Requires WebSocket server running on ws://localhost:8080
-        </div>
-      </div>
-    </div>
-  );
+      {!me.memorized && <button className="btn primary" onClick={() => send('HIDE_CARDS', { round: game.round })}>
+        <Icon name="lock"/>Hide my cards
+      </button>}
+      <p role="status">{ready} of {game.players.length} ready</p>
+    </section>
+  </main>;
+}
+
+const actionNames: Record<PendingActionType, string> = {
+  peekOwn: 'Peek at your card', peekOpponent: 'Peek at a rival’s card',
+  blindSwitch: 'Blind swap', guidedSwitch: 'Guided swap'
 };
 
-const LobbyScreen: React.FC<{
-  game: Game;
-  isHost: boolean;
-  onStartGame: () => void;
-  onLeaveGame: () => void;
-}> = ({ game, isHost, onStartGame, onLeaveGame }) => {
-  return (
-    <div className="card">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap' }}>
-        <h2>Game Lobby</h2>
-        <div style={{ background: '#e2e8f0', padding: '10px 15px', borderRadius: '8px', fontWeight: 'bold', fontFamily: 'monospace' }}>
-          Code: {game.code}
-        </div>
+function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => void }) {
+  const [matching, setMatching] = useState(false);
+  const [own, setOwn] = useState<number | null>(null);
+  const [other, setOther] = useState<Pick | null>(null);
+  const active = game.players.find(p => p.id === game.currentPlayerId)!;
+  const myTurn = active.id === me.id;
+  const caller = game.players.find(p => p.id === game.caboCallerId);
+  const top = game.discardPile[game.discardPile.length - 1];
+  const draw = game.drawnCard;
+  const power = getActionType(draw);
+  const pending = game.pendingAction;
+  const action = myTurn ? pending?.type : undefined;
+  const guided = pending?.selection;
+  const opponents = game.players.filter(p => p.id !== me.id);
+  const canTarget = (p: Player) => p.id !== game.caboCallerId && p.cards.length > 0;
+  const canDraw = myTurn && !draw && !pending && !matching;
+  const swap = action === 'blindSwitch' || action === 'guidedSwitch';
+  const needOwn = matching || !!draw || action === 'peekOwn' || swap;
+  const needOther = matching || action === 'peekOpponent' || swap;
+  const hasTarget = opponents.some(canTarget);
+  const target = opponents.find(p => p.id === other?.playerId);
+  const signature = game.players.map(p => p.id + ':' + p.cards.length).join('|');
+
+  function resetSelection() {
+    setOwn(null);
+    setOther(null);
+    setMatching(false);
+  }
+  // A changed hand can move the chosen slot, even in the middle of another turn.
+  useEffect(resetSelection, [signature, top.suit, top.value, game.caboCallerId, action, guided]);
+  function execute(type: MessageType, payload?: Record<string, unknown>) {
+    resetSelection();
+    send(type, payload);
+  }
+  function select(player: Player, index: number) {
+    if (player.id === me.id) {
+      setOwn(own === index ? null : index);
+    } else {
+      setOther(other?.playerId === player.id && other.index === index ? null : { playerId: player.id, index });
+    }
+  }
+  function hand(player: Player) {
+    const mine = player.id === me.id;
+    const protectedHand = !mine && player.id === game.caboCallerId;
+    const enabled = (matching || !guided) && (mine ? needOwn : needOther && !protectedHand);
+    return <div key={player.id} className={`hand ${mine ? 'mine' : ''} ${active.id === player.id ? 'active' : ''}`}>
+      <div className="hand-name">
+        <Avatar index={game.players.indexOf(player)}/>
+        <strong className="truncate" title={player.name}>{mine ? 'You' : player.name}</strong>
+        {player.id === game.caboCallerId && <span aria-label="Protected" title="Protected"><Icon name="lock" size={15}/></span>}
       </div>
-      
-      <div style={{ textAlign: 'center', padding: '15px', background: '#e6fffa', border: '2px solid #38b2ac', borderRadius: '10px', margin: '20px 0', fontWeight: 'bold', color: '#234e52' }}>
-        Waiting for players to join... ({game.players.length}/8 players)
-      </div>
-
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '15px', margin: '20px 0' }}>
-        {game.players.map((player) => (
-          <div 
-            key={player.id}
-            style={{
-              background: '#f7fafc',
-              padding: '15px',
-              borderRadius: '10px',
-              border: `2px solid ${player.isHost ? '#f56565' : '#e2e8f0'}`
-            }}
-          >
-            <div><strong>{player.name}</strong> {player.isHost && '(Host)'}</div>
-          </div>
-        ))}
-      </div>
-      
-      <div style={{ textAlign: 'center' }}>
-        <button 
-          onClick={onStartGame}
-          disabled={!isHost || game.players.length < 2}
-        >
-          {game.players.length < 2 ? 'Need 2+ players' : isHost ? 'Start Game' : 'Waiting for host'}
-        </button>
-        <button onClick={onLeaveGame}>Leave Game</button>
-      </div>
-    </div>
-  );
-};
-
-const GameScreen: React.FC<{
-  game: Game;
-  playerId: string;
-  drawnCard: Card | null;
-  peekedCards: Map<string, Card>;
-  showSpecialPowerMenu: boolean;
-  onDrawCard: () => void;
-  onTakeDiscard: () => void;
-  onReplaceCard: (cardIndex: number) => void;
-  onDiscardDrawn: () => void;
-  onCallCabo: () => void;
-  onPeekOwnCard: (cardIndex: number) => void;
-  onPeekOpponentCard: (opponentId: string, cardIndex: number) => void;
-  onSwitchCards: (opponentId: string, playerCardIndex: number, opponentCardIndex: number) => void;
-  onToggleSpecialPowerMenu: () => void;
-  onLeaveGame: () => void;
-}> = ({ 
-  game, 
-  playerId, 
-  drawnCard, 
-  peekedCards,
-  showSpecialPowerMenu,
-  onDrawCard, 
-  onTakeDiscard, 
-  onReplaceCard,
-  onDiscardDrawn,
-  onCallCabo, 
-  onPeekOwnCard,
-  onPeekOpponentCard,
-  onSwitchCards,
-  onToggleSpecialPowerMenu,
-  onLeaveGame 
-}) => {
-  const currentPlayer = game.players.find(p => p.id === playerId);
-  const topDiscard = game.discardPile[game.discardPile.length - 1];
-  const isMyTurn = game.currentPlayerId === playerId;
-
-  return (
-    <div className="card">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '10px' }}>
-        <div>Game Code: <strong>{game.code}</strong></div>
-        <div>Turn: <strong>{game.players.find(p => p.id === game.currentPlayerId)?.name || ''}</strong></div>
-        <div>Round: <strong>{game.round}</strong></div>
-      </div>
-
-      {game.caboCallerId && (
-        <div style={{ textAlign: 'center', padding: '15px', background: '#fff5f5', border: '2px solid #fc8181', borderRadius: '10px', margin: '20px 0', fontWeight: 'bold', color: '#c53030' }}>
-          🎺 CABO called by {game.players.find(p => p.id === game.caboCallerId)?.name}! Everyone gets one more turn!
-        </div>
-      )}
-
-      {isMyTurn ? (
-        <div style={{ textAlign: 'center', padding: '15px', background: '#c6f6d5', border: '2px solid #38a169', borderRadius: '10px', margin: '20px 0', fontWeight: 'bold', color: '#22543d' }}>
-          ✨ It's your turn! {drawnCard ? 'Choose a card to replace or discard' : 'Draw a card or take from discard pile'}
-        </div>
-      ) : (
-        <div style={{ textAlign: 'center', padding: '15px', background: '#e6fffa', border: '2px solid #38b2ac', borderRadius: '10px', margin: '20px 0', fontWeight: 'bold', color: '#234e52' }}>
-          Waiting for {game.players.find(p => p.id === game.currentPlayerId)?.name}'s turn...
-        </div>
-      )}
-
-      {/* Drawn Card Display */}
-      {drawnCard && isMyTurn && (
-        <div style={{ textAlign: 'center', margin: '20px 0' }}>
-          <div style={{ fontSize: '18px', marginBottom: '10px', fontWeight: 'bold' }}>You drew:</div>
-          <div 
-            style={{
-              width: '100px',
-              height: '150px',
-              borderRadius: '10px',
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontWeight: 'bold',
-              fontSize: '24px',
-              background: 'white',
-              border: '3px solid #4299e1',
-              color: isRedCard(drawnCard) ? '#e53e3e' : '#2d3748',
-              boxShadow: '0 4px 6px rgba(0,0,0,0.1)'
-            }}
-          >
-            {getCardDisplay(drawnCard)}
-          </div>
-          <div style={{ marginTop: '10px' }}>
-            <button onClick={onDiscardDrawn}>Discard This Card</button>
-          </div>
-        </div>
-      )}
-
-      {/* Deck Area */}
-      <div style={{ display: 'flex', justifyContent: 'center', gap: '20px', margin: '30px 0', flexWrap: 'wrap' }}>
-        <div style={{ textAlign: 'center' }}>
-          <div 
-            onClick={isMyTurn && !drawnCard ? onDrawCard : undefined}
-            style={{
-              width: '80px',
-              height: '120px',
-              borderRadius: '10px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontWeight: 'bold',
-              fontSize: '18px',
-              cursor: isMyTurn && !drawnCard ? 'pointer' : 'not-allowed',
-              marginBottom: '10px',
-              background: isMyTurn && !drawnCard ? 'linear-gradient(135deg, #4299e1 0%, #3182ce 100%)' : '#a0aec0',
-              color: 'white',
-              opacity: isMyTurn && !drawnCard ? 1 : 0.6
-            }}
-          >
-            DECK
-          </div>
-          <div style={{ fontSize: '12px' }}>{game.deck.length} cards</div>
-        </div>
-        <div style={{ textAlign: 'center' }}>
-          <div 
-            onClick={isMyTurn && !drawnCard ? onTakeDiscard : undefined}
-            style={{
-              width: '80px',
-              height: '120px',
-              borderRadius: '10px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontWeight: 'bold',
-              fontSize: '18px',
-              cursor: isMyTurn && !drawnCard ? 'pointer' : 'not-allowed',
-              marginBottom: '10px',
-              background: 'white',
-              border: `2px solid ${isMyTurn && !drawnCard ? '#2d3748' : '#cbd5e0'}`,
-              color: topDiscard && isRedCard(topDiscard) ? '#e53e3e' : '#2d3748',
-              opacity: isMyTurn && !drawnCard ? 1 : 0.6
-            }}
-          >
-            {topDiscard ? getCardDisplay(topDiscard) : '-'}
-          </div>
-          <div style={{ fontSize: '12px' }}>Discard Pile</div>
-        </div>
-      </div>
-
-      {/* Action Buttons */}
-      <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap', margin: '20px 0' }}>
-        <button 
-          onClick={onCallCabo}
-          disabled={!isMyTurn || !!game.caboCallerId}
-          style={{
-            background: game.caboCallerId ? '#cbd5e0' : 'linear-gradient(135deg, #ffd89b 0%, #19547b 100%)',
-            fontSize: '18px',
-            padding: '20px 40px'
-          }}
-        >
-          {game.caboCallerId ? 'CABO Called' : 'Call CABO!'}
-        </button>
-      </div>
-
-      {/* Players Area */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '15px', margin: '20px 0' }}>
-        {game.players.map((player) => {
-          const isCurrentPlayer = player.id === playerId;
-          const isPlayerTurn = player.id === game.currentPlayerId;
-          return (
-            <div 
-              key={player.id}
-              style={{
-                background: isPlayerTurn ? '#fef5e7' : (isCurrentPlayer ? '#edf2f7' : '#f7fafc'),
-                padding: '15px',
-                borderRadius: '10px',
-                border: `3px solid ${isPlayerTurn ? '#f59e0b' : (isCurrentPlayer ? '#667eea' : '#e2e8f0')}`
-              }}
-            >
-              <div style={{ marginBottom: '10px', fontWeight: 'bold' }}>
-                {player.name} {isCurrentPlayer && '(You)'} {isPlayerTurn && '🎯'}
-              </div>
-              <div style={{ display: 'flex', gap: '8px', margin: '10px 0', flexWrap: 'wrap', justifyContent: 'center' }}>
-                {player.cards.map((card, cardIndex) => {
-                  let cardContent = '?';
-                  let isVisible = false;
-                  let cardColor = '#2d3748';
-                  const peekKey = `${player.id}-${cardIndex}`;
-                  const peekedCard = peekedCards.get(peekKey);
-
-                  if (isCurrentPlayer) {
-                    if (player.canSeeCorners && (cardIndex === 0 || cardIndex === 3)) {
-                      cardContent = getCardDisplay(card);
-                      isVisible = true;
-                      cardColor = isRedCard(card) ? '#e53e3e' : '#2d3748';
-                    } else if (peekedCard) {
-                      cardContent = getCardDisplay(peekedCard);
-                      isVisible = true;
-                      cardColor = isRedCard(peekedCard) ? '#e53e3e' : '#2d3748';
-                    }
-                  } else if (peekedCard) {
-                    cardContent = getCardDisplay(peekedCard);
-                    isVisible = true;
-                    cardColor = isRedCard(peekedCard) ? '#e53e3e' : '#2d3748';
-                  }
-
-                  const canReplace = isMyTurn && drawnCard && isCurrentPlayer;
-
-                  return (
-                    <div 
-                      key={cardIndex}
-                      onClick={() => canReplace && onReplaceCard(cardIndex)}
-                      style={{
-                        width: '60px',
-                        height: '90px',
-                        border: isVisible ? '2px solid #2d3748' : '2px dashed #cbd5e0',
-                        borderRadius: '8px',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        background: isVisible ? 'white' : (isCurrentPlayer ? 'linear-gradient(135deg, #4299e1 0%, #3182ce 100%)' : '#e2e8f0'),
-                        cursor: canReplace ? 'pointer' : 'default',
-                        fontWeight: 'bold',
-                        fontSize: '14px',
-                        color: isVisible ? cardColor : (isCurrentPlayer ? 'white' : '#718096'),
-                        transition: 'transform 0.2s',
-                        boxShadow: canReplace ? '0 2px 8px rgba(0,0,0,0.2)' : 'none'
-                      }}
-                      onMouseEnter={(e) => canReplace && (e.currentTarget.style.transform = 'scale(1.05)')}
-                      onMouseLeave={(e) => canReplace && (e.currentTarget.style.transform = 'scale(1)')}
-                    >
-                      {cardContent}
-                    </div>
-                  );
-                })}
-              </div>
-              {game.state === 'finished' && (
-                <div style={{ marginTop: '10px', fontWeight: 'bold', color: '#2d3748' }}>
-                  Final Score: {player.score}
-                </div>
-              )}
-            </div>
-          );
+      {player.cards.length === 0 ? <small>No cards</small> : <div className="hand-grid">
+        {player.cards.map((card,i) => {
+          const selected = mine ? own === i : other?.playerId === player.id && other?.index === i;
+          const label = `${mine ? 'Your' : player.name + '’s'} card ${i+1}, ${card ? getCardDisplay(card) : 'face down'}`;
+          return <button key={i} aria-label={label} aria-pressed={selected}
+            disabled={!enabled} onClick={() => select(player,i)}>
+            <CardFace card={card}/>
+            {selected && <span className="selection-mark"><Icon name="check" size={15}/></span>}
+          </button>;
         })}
-      </div>
-
-      {/* Special Powers Info */}
-      <div style={{ background: '#f7fafc', padding: '15px', borderRadius: '10px', margin: '20px 0', fontSize: '13px' }}>
-        <strong>💡 Tip:</strong> When you discard 6/7/8/9/10/J/Q/K, you can use their special powers!
-        <div style={{ marginTop: '8px', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '5px' }}>
-          <div>6,7: Peek at your own card</div>
-          <div>8,9: Peek at opponent's card</div>
-          <div>10,J: Blind swap with opponent</div>
-          <div>Q,Black K: Peek & choose to swap</div>
+      </div>}
+    </div>;
+  }
+  function describeCard(player: Player, index: number) {
+    const owner = player.id === me.id ? 'your' : `${player.name}’s`;
+    const card = player.cards[index];
+    if (card) return `${owner} ${getCardDisplay(card)}`;
+    const position = ['top left', 'top right', 'bottom left', 'bottom right'][index];
+    return player.cards.length <= 4 ? `${owner} ${position} card` : `${owner} card ${index + 1}`;
+  }
+  const selfLabel = own === null ? '' : describeCard(me, own);
+  const otherLabel = other && target ? describeCard(target, other.index) : '';
+  const pairReady = own !== null && other && target && canTarget(target);
+  function controls() {
+    if (matching) {
+      const ready = own !== null && (!other || pairReady);
+      return <>
+        <h2>Match {top.value}</h2>
+        <p>{other ? own === null ? `Choose a card to give ${target?.name}.` : `Discard ${otherLabel} and give ${selfLabel}.` :
+          own === null ? 'Choose your card or an opponent’s card of the same rank.' : `Discard ${selfLabel}, or pick an opponent’s card to trade it for.`}</p>
+        <small>Wrong guess? You take one extra card.</small>
+        <div className="row">
+          <button className="btn primary" disabled={!ready} onClick={() => execute('MATCH_DISCARD',{
+            targetPlayerId: other?.playerId ?? me.id, targetCardIndex: other?.index ?? own,
+            giveCardIndex: other ? own : undefined
+          })}>Confirm match</button>
+          <button className="link" onClick={resetSelection}>Cancel</button>
         </div>
+      </>;
+    }
+    if (!myTurn) return <>
+      <h2>{active.name}’s turn</h2>
+      <p>{pending ? `${active.name} is using a ${getCardDisplay(pending.card)}.` : 'Watch the discard pile. You can match even when it’s not your turn.'}</p>
+    </>;
+    if (draw) return <>
+      <h2>You drew {getCardDisplay(draw)}</h2>
+      <p>{own !== null ? `Replace ${selfLabel} with ${getCardDisplay(draw)}?` : me.cards.length ?
+        'Select a card in your hand to replace it, or discard your draw.' : 'No cards in hand. Discard your draw to continue.'}</p>
+      <div className="row">
+        {me.cards.length > 0 && <button className="btn primary" disabled={own === null}
+          onClick={() => execute('REPLACE_CARD',{ cardIndex:own })}>Swap in</button>}
+        <button className="btn secondary" onClick={() => execute('DISCARD_DRAWN')}>
+          {power ? 'Use action' : 'Discard'}
+        </button>
       </div>
-
-      <div style={{ textAlign: 'center' }}>
-        <button onClick={onLeaveGame}>Leave Game</button>
+      {power && <small>Discard to use: {actionNames[power].toLowerCase()}</small>}
+    </>;
+    if (action && pending) {
+      if (guided) return <>
+        <h2>Switch these cards?</h2>
+        <p>You: {getCardDisplay(guided.playerCard)} · {opponents.find(p => p.id === guided.opponentId)?.name}: {getCardDisplay(guided.opponentCard)}</p>
+        <div className="row">
+          <button className="btn primary" onClick={() => execute('COMPLETE_GUIDED_SWITCH',{ shouldSwitch:true })}>Switch cards</button>
+          <button className="btn secondary" onClick={() => execute('COMPLETE_GUIDED_SWITCH',{ shouldSwitch:false })}>Keep cards</button>
+        </div>
+      </>;
+      const possible = (!needOwn || !!me.cards.length) && (!needOther || hasTarget);
+      const ready = swap ? pairReady : action === 'peekOwn' ? own !== null : other;
+      const commit = () => {
+        if (swap && other) execute(action === 'blindSwitch' ? 'SWITCH_CARDS' : 'GUIDED_PEEK',{
+          opponentId:other.playerId, playerCardIndex:own, opponentCardIndex:other.index
+        });
+        else if (action === 'peekOwn') execute('PEEK_OWN_CARD',{ cardIndex:own });
+        else if (other) execute('PEEK_OPPONENT_CARD',{ opponentId:other.playerId, cardIndex:other.index });
+      };
+      return <>
+        <h2>{actionNames[action]}</h2>
+        <p>{!possible ? 'No eligible cards. Skip this action to finish your turn.' :
+          ready ? swap ? `Selected ${selfLabel} and ${otherLabel}.` : `Selected ${selfLabel || otherLabel}.` :
+          swap ? 'Choose one of your cards and one opponent’s card.' :
+          action === 'peekOwn' ? 'Choose a card from your hand.' : 'Choose a card from another hand.'}</p>
+        <div className="row">
+          {possible && <button className="btn primary" disabled={!ready} onClick={commit}>
+            {swap ? action === 'guidedSwitch' ? 'Look at both' : 'Swap blind' : 'Reveal card'}
+          </button>}
+          <button className="link" onClick={() => execute('SKIP_ACTION')}>Skip action</button>
+        </div>
+      </>;
+    }
+    return <>
+      <h2>Your turn</h2>
+      <p>{game.caboCallerId ? 'Draw a card to play your last turn.' : 'Draw from the deck, or call Cabo before drawing.'}</p>
+      <div className="row">
+        <button className="btn primary" onClick={() => execute('DRAW_CARD')}>Draw card <Icon name="arrow" size={18}/></button>
+        {!game.caboCallerId && <button className="btn secondary" onClick={onCall}>Call Cabo</button>}
       </div>
+    </>;
+  }
+  return <main className="game-board">
+    <div className="board-info">
+      <strong>Round {game.round}</strong>
+      {game.caboCallerId ? <span><Icon name="lock" size={16}/>{caller ? `${caller.name} called Cabo` : 'Cabo caller left'} · {game.caboTurnsRemaining} left</span> :
+        <span><Icon name="group" size={17}/>{game.players.length} players</span>}
     </div>
-  );
-};
-
-const GameOverScreen: React.FC<{
-  game: Game;
-  onPlayAgain: () => void;
-  onBackToMenu: () => void;
-}> = ({ game, onPlayAgain, onBackToMenu }) => {
-  const sortedPlayers = [...game.players].sort((a, b) => a.score - b.score);
-  const winner = sortedPlayers[0];
-
-  return (
-    <div className="card">
-      <h2 style={{ textAlign: 'center', marginBottom: '20px' }}>🎉 Game Over! 🎉</h2>
-      
-      <div style={{ textAlign: 'center', padding: '20px', background: '#fef5e7', border: '3px solid #f59e0b', borderRadius: '10px', margin: '20px 0' }}>
-        <div style={{ fontSize: '24px', fontWeight: 'bold', color: '#92400e', marginBottom: '10px' }}>
-          🏆 Winner: {winner.name} 🏆
-        </div>
-        <div style={{ fontSize: '18px', color: '#78350f' }}>
-          Score: {winner.score}
-        </div>
+    <section className="opponents" aria-label="Other players">{opponents.map(hand)}</section>
+    <section className="play-area">
+      <div className="piles">
+        <button className="pile" aria-label={`Draw from deck, ${game.deck.length} left`} disabled={!canDraw}
+          onClick={() => execute('DRAW_CARD')}>
+          <CardFace card={null}/><small>Deck · {game.deck.length}</small>
+        </button>
+        <div className="pile"><CardFace card={top}/><small>Discard</small></div>
+        {draw && <div className="pile fresh"><CardFace card={draw}/><small>Drawn</small></div>}
       </div>
-
-      <div style={{ margin: '20px 0' }}>
-        <h3 style={{ marginBottom: '15px', textAlign: 'center' }}>Final Scores</h3>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          {sortedPlayers.map((player, index) => (
-            <div 
-              key={player.id}
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                padding: '15px',
-                background: index === 0 ? '#fef3c7' : '#f7fafc',
-                border: `2px solid ${index === 0 ? '#f59e0b' : '#e2e8f0'}`,
-                borderRadius: '10px'
-              }}
-            >
-              <div>
-                <span style={{ fontWeight: 'bold', marginRight: '10px' }}>
-                  {index + 1}.
-                </span>
-                {player.name}
-              </div>
-              <div style={{ fontWeight: 'bold', fontSize: '18px' }}>
-                {player.score} points
-              </div>
-            </div>
-          ))}
-        </div>
+      <div className="action-area">
+        <div className="instruction" aria-live="polite">{controls()}</div>
+        {!matching && <button className="match-link" disabled={!me.cards.length}
+          onClick={() => {resetSelection(); setMatching(true);}}>
+          <Icon name="cards" size={18}/>Match {getCardDisplay(top)}
+        </button>}
       </div>
+      {hand(me)}
+    </section>
+  </main>;
+}
 
-      <div style={{ textAlign: 'center', marginTop: '30px' }}>
-        <button onClick={onPlayAgain}>Play Again</button>
-        <button onClick={onBackToMenu}>Back to Menu</button>
-      </div>
+function Results({ game, me, send }: ScreenProps) {
+  const winners = game.results.filter(p => p.rank === 1);
+  const ready = game.players.filter(p => p.readyForRematch);
+  const alone = game.players.length === 1;
+  return <main className="waiting">
+    <TableArt/>
+    <section className="room results">
+      <span className="eyebrow">Round {game.round} · Final scores</span>
+      <h1>{winners.length > 1 ? 'Tie: ' : ''}{winners.map(p => p.name).join(', ')}{winners.length === 1 ? ' wins!' : ''}</h1>
+      <ol>
+        {game.results.map(p => <li key={p.id} className={p.rank === 1 ? 'winner' : ''}>
+          <span>{p.rank}.</span>
+          <strong className="truncate" title={p.name}>{p.name}{p.id === me.id && ' (you)'}</strong>
+          <div>{p.cards.length ? p.cards.map(card => <span key={getCardDisplay(card)}
+            title={`${getCardValue(card)} points`} className={isRedCard(card) ? 'red' : ''}>{getCardDisplay(card)}</span>) : 'No cards'}</div>
+          <b>{p.score} pts</b>
+        </li>)}
+      </ol>
+      <p role="status">{alone ? 'Return to the lobby to invite another player.' :
+        ready.length ? `Ready: ${ready.map(p => p.name).join(', ')} (${ready.length}/${game.players.length})` :
+        'The next deal starts when everyone is ready.'}</p>
+      <button className="btn primary" disabled={me.readyForRematch} onClick={() => send('PLAY_AGAIN')}>
+        {alone ? 'Return to lobby' : me.readyForRematch ? 'Waiting for players' : 'Play again'} <Icon name="arrow"/>
+      </button>
+      <button className="link" onClick={() => send('LEAVE_GAME')}>Back to menu</button>
+    </section>
+  </main>;
+}
+
+function Dialog({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return <dialog ref={ref} aria-labelledby="popup-title" onCancel={onClose}
+    onClick={e => {if (e.target === ref.current) onClose();}}>
+    <div className="dialog-body">
+      <button className="close" onClick={onClose} aria-label="Close"><Icon name="close" size={24}/></button>
+      {children}
     </div>
-  );
-};
+  </dialog>;
+}
 
-// Main App Component
-const CaboCardGame: React.FC = () => {
-  const [gameState, setGameState] = useState<GameState>({
-    screen: 'menu',
-    playerName: '',
-    gameCode: '',
-    playerId: null,
-    isHost: false,
-    currentGame: null,
-    selectedCard: null,
-    drawnCard: null,
-    peekedCards: new Map(),
-    showSpecialPowerMenu: false
-  });
+function CaboCardGame() {
+  const [game, setGame] = useState<Game | null>(null);
+  const [playerId] = useState(() => `player_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+  const [connected, setConnected] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [popup, setPopup] = useState<Popup>(null);
+  const [sound, setSound] = useState(false);
+  const audio = useRef<AudioContext | null>(null);
+  const socket = useRef<WebSocket | null>(null);
+  const me = game?.players.find(p => p.id === playerId);
 
-  const [ws] = useState(() => new RealWebSocket());
+  function turnSound() {
+    const ctx = audio.current;
+    if (!ctx || ctx.state !== 'running') return;
+    const tick = ctx.createOscillator();
+    const gain = ctx.createGain();
+    tick.frequency.setValueAtTime(750, ctx.currentTime);
+    tick.frequency.exponentialRampToValueAtTime(390, ctx.currentTime + 0.08);
+    gain.gain.setValueAtTime(0.12, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.13);
+    tick.connect(gain).connect(ctx.destination);
+    tick.start();
+    tick.stop(ctx.currentTime + 0.14);
+  }
+  async function toggleSound() {
+    if (sound) {
+      await audio.current?.suspend();
+      setSound(false);
+    } else {
+      try {
+        audio.current ??= new AudioContext();
+        await audio.current.resume();
+        setSound(true);
+        turnSound();
+      } catch {
+        setNotice('Sound isn’t available in this browser.');
+      }
+    }
+  }
+  useEffect(() => {
+    if (game?.currentPlayerId === playerId) turnSound();
+  }, [game?.currentPlayerId, playerId]);
 
   useEffect(() => {
-    ws.onmessage = (event) => {
-      const message: ServerMessage = JSON.parse(event.data);
-      handleServerMessage(message);
-    };
-  }, [ws]);
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 3200);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+  useEffect(() => {
+    setPopup(null);
+    setNotice('');
+    setError('');
+  }, [game?.state]);
 
-  const handleServerMessage = (message: ServerMessage) => {
-    switch (message.type) {
-      case 'GAME_CREATED':
-        setGameState(prev => ({
-          ...prev,
-          gameCode: message.gameCode!,
-          currentGame: message.game!,
-          screen: 'lobby'
-        }));
-        break;
-
-      case 'GAME_JOINED':
-        setGameState(prev => ({
-          ...prev,
-          currentGame: message.game!,
-          screen: 'lobby'
-        }));
-        break;
-
-      case 'GAME_STARTED':
-        setGameState(prev => ({
-          ...prev,
-          currentGame: message.game!,
-          screen: 'game',
-          peekedCards: new Map()
-        }));
-        break;
-
-      case 'CARD_DRAWN':
-        setGameState(prev => ({
-          ...prev,
-          currentGame: message.game!,
-          drawnCard: message.playerId === prev.playerId ? message.drawnCard! : prev.drawnCard
-        }));
-        break;
-
-      case 'CARD_REPLACED':
-      case 'CARD_DISCARDED':
-        setGameState(prev => ({
-          ...prev,
-          currentGame: message.game!,
-          drawnCard: null
-        }));
-        if (message.game!.state === 'finished') {
-          setGameState(prev => ({ ...prev, screen: 'game-over' }));
+  useEffect(() => {
+    let retry: number;
+    const connect = () => {
+      const ws = new WebSocket(WS_URL);
+      socket.current = ws;
+      ws.onopen = () => setConnected(true);
+      ws.onclose = () => {
+        setConnected(false);
+        setGame(null);
+        retry = window.setTimeout(connect, 3000);
+      };
+      ws.onmessage = (event) => {
+        const message: ServerMessage = JSON.parse(event.data);
+        if (message.game) setGame(message.game);
+        switch (message.type) {
+          case 'GAME_LEFT':
+            setGame(null);
+            break;
+          case 'CARD_PEEKED':
+          case 'OPPONENT_CARD_PEEKED':
+            if (message.card) setNotice(`You peeked at ${getCardDisplay(message.card)}.`);
+            break;
+          case 'CARDS_SWITCHED':
+            setNotice('Cards switched.');
+            break;
+          case 'MATCH_DISCARD_RESULT':
+            if (message.message) setNotice(message.message);
+            break;
+          case 'ERROR':
+            if (message.message) setError(message.message);
+            break;
         }
-        break;
+      };
+    };
+    connect();
+    return () => {
+      window.clearTimeout(retry);
+      if (socket.current) {
+        socket.current.onclose = null;
+        socket.current.onmessage = null;
+        socket.current.close();
+      }
+      audio.current?.close();
+    };
+  }, []);
 
-      case 'CABO_CALLED':
-        setGameState(prev => ({
-          ...prev,
-          currentGame: message.game!
-        }));
-        alert(`${message.callerName} called CABO! Everyone gets one more turn!`);
-        break;
-
-      case 'CARD_PEEKED':
-        setGameState(prev => {
-          const newPeekedCards = new Map(prev.peekedCards);
-          newPeekedCards.set(`${prev.playerId}-${message.cardIndex}`, message.card!);
-          return {
-            ...prev,
-            peekedCards: newPeekedCards
-          };
-        });
-        alert(`You peeked at your card: ${getCardDisplay(message.card!)}`);
-        break;
-
-      case 'OPPONENT_CARD_PEEKED':
-        setGameState(prev => {
-          const newPeekedCards = new Map(prev.peekedCards);
-          newPeekedCards.set(`${message.opponentId}-${message.cardIndex}`, message.card!);
-          return {
-            ...prev,
-            peekedCards: newPeekedCards
-          };
-        });
-        alert(`You peeked at opponent's card: ${getCardDisplay(message.card!)}`);
-        break;
-
-      case 'CARDS_SWITCHED':
-        setGameState(prev => ({
-          ...prev,
-          currentGame: message.game!
-        }));
-        alert('Cards have been switched!');
-        break;
-
-      case 'PLAYER_LEFT':
-        setGameState(prev => ({
-          ...prev,
-          currentGame: message.game!
-        }));
-        break;
-
-      case 'GAME_LEFT':
-        handleBackToMenu();
-        break;
-
-      case 'ERROR':
-        alert(message.message);
-        break;
-    }
+  const send: Send = (type, payload) => {
+    if (socket.current?.readyState !== WebSocket.OPEN) return;
+    setError('');
+    setNotice('');
+    socket.current.send(JSON.stringify({ type, gameCode: game?.code, ...payload, playerId }));
   };
-
-  const handleCreateGame = (playerName: string) => {
-    const playerId = 'player_' + Date.now() + '_' + Math.random().toString(36).substring(7);
-    setGameState(prev => ({
-      ...prev,
-      playerName,
-      playerId,
-      isHost: true
-    }));
-
-    ws.send(JSON.stringify({
-      type: 'CREATE_GAME',
-      playerName,
-      playerId
-    }));
-  };
-
-  const handleJoinGame = (playerName: string, gameCode: string) => {
-    const playerId = 'player_' + Date.now() + '_' + Math.random().toString(36).substring(7);
-    setGameState(prev => ({
-      ...prev,
-      playerName,
-      gameCode,
-      playerId
-    }));
-
-    ws.send(JSON.stringify({
-      type: 'JOIN_GAME',
-      playerName,
-      playerId,
-      gameCode
-    }));
-  };
-
-  const handleStartGame = () => {
-    ws.send(JSON.stringify({
-      type: 'START_GAME',
-      gameCode: gameState.gameCode
-    }));
-  };
-
-  const handleLeaveGame = () => {
-    ws.send(JSON.stringify({
-      type: 'LEAVE_GAME',
-      gameCode: gameState.gameCode,
-      playerId: gameState.playerId
-    }));
-  };
-
-  const handleBackToMenu = () => {
-    setGameState({
-      screen: 'menu',
-      playerName: '',
-      gameCode: '',
-      playerId: null,
-      isHost: false,
-      currentGame: null,
-      selectedCard: null,
-      drawnCard: null,
-      peekedCards: new Map(),
-      showSpecialPowerMenu: false
-    });
-  };
-
-  const handleDrawCard = () => {
-    ws.send(JSON.stringify({
-      type: 'DRAW_CARD',
-      gameCode: gameState.gameCode,
-      playerId: gameState.playerId
-    }));
-  };
-
-  const handleTakeDiscard = () => {
-    ws.send(JSON.stringify({
-      type: 'TAKE_DISCARD',
-      gameCode: gameState.gameCode,
-      playerId: gameState.playerId
-    }));
-  };
-
-  const handleReplaceCard = (cardIndex: number) => {
-    ws.send(JSON.stringify({
-      type: 'REPLACE_CARD',
-      gameCode: gameState.gameCode,
-      playerId: gameState.playerId,
-      cardIndex
-    }));
-  };
-
-  const handleDiscardDrawn = () => {
-    ws.send(JSON.stringify({
-      type: 'DISCARD_DRAWN',
-      gameCode: gameState.gameCode,
-      playerId: gameState.playerId
-    }));
-  };
-
-  const handleCallCabo = () => {
-    if (window.confirm('Are you sure you want to call CABO? Everyone will get one more turn!')) {
-      ws.send(JSON.stringify({
-        type: 'CALL_CABO',
-        gameCode: gameState.gameCode,
-        playerId: gameState.playerId
-      }));
-    }
-  };
-
-  const handlePeekOwnCard = (cardIndex: number) => {
-    ws.send(JSON.stringify({
-      type: 'PEEK_OWN_CARD',
-      gameCode: gameState.gameCode,
-      playerId: gameState.playerId,
-      cardIndex
-    }));
-  };
-
-  const handlePeekOpponentCard = (opponentId: string, cardIndex: number) => {
-    ws.send(JSON.stringify({
-      type: 'PEEK_OPPONENT_CARD',
-      gameCode: gameState.gameCode,
-      playerId: gameState.playerId,
-      opponentId,
-      cardIndex
-    }));
-  };
-
-  const handleSwitchCards = (opponentId: string, playerCardIndex: number, opponentCardIndex: number) => {
-    ws.send(JSON.stringify({
-      type: 'SWITCH_CARDS',
-      gameCode: gameState.gameCode,
-      playerId: gameState.playerId,
-      opponentId,
-      playerCardIndex,
-      opponentCardIndex
-    }));
-  };
-
-  const handleToggleSpecialPowerMenu = () => {
-    setGameState(prev => ({
-      ...prev,
-      showSpecialPowerMenu: !prev.showSpecialPowerMenu
-    }));
-  };
-
-  const handlePlayAgain = () => {
-    alert('Play again functionality - would reset the game');
-  };
-
-  return (
-    <div style={{
-      fontFamily: "'Segoe UI', Tahoma, Geneva, Verdana, sans-serif",
-      background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-      minHeight: '100vh',
-      color: '#333'
-    }}>
-      <style>
-        {`
-          * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-          }
-
-          button {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            border: none;
-            padding: 15px 30px;
-            border-radius: 10px;
-            font-size: 16px;
-            font-weight: bold;
-            cursor: pointer;
-            margin: 10px;
-            transition: transform 0.2s, box-shadow 0.2s;
-          }
-
-          button:hover:not(:disabled) {
-            transform: translateY(-2px);
-            box-shadow: 0 5px 15px rgba(0,0,0,0.3);
-          }
-
-          button:disabled {
-            opacity: 0.5;
-            cursor: not-allowed;
-            transform: none;
-          }
-
-          input:focus {
-            outline: none;
-            border-color: #667eea !important;
-          }
-
-          .card {
-            background: white;
-            border-radius: 15px;
-            padding: 30px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.2);
-            margin: 20px;
-          }
-        `}
-      </style>
-      
-      <div style={{ maxWidth: '1200px', margin: '0 auto', padding: '20px' }}>
-        <h1 style={{ 
-          textAlign: 'center', 
-          color: 'white', 
-          marginBottom: '30px', 
-          fontSize: '3em', 
-          textShadow: '2px 2px 4px rgba(0,0,0,0.3)' 
-        }}>
-          🎴 Cabo Card Game
-        </h1>
-
-        {gameState.screen === 'menu' && (
-          <MenuScreen 
-            onCreateGame={handleCreateGame}
-            onJoinGame={handleJoinGame}
-          />
-        )}
-
-        {gameState.screen === 'lobby' && gameState.currentGame && (
-          <LobbyScreen 
-            game={gameState.currentGame}
-            isHost={gameState.isHost}
-            onStartGame={handleStartGame}
-            onLeaveGame={handleLeaveGame}
-          />
-        )}
-
-        {gameState.screen === 'game' && gameState.currentGame && gameState.playerId && (
-          <GameScreen 
-            game={gameState.currentGame}
-            playerId={gameState.playerId}
-            drawnCard={gameState.drawnCard}
-            peekedCards={gameState.peekedCards}
-            showSpecialPowerMenu={gameState.showSpecialPowerMenu}
-            onDrawCard={handleDrawCard}
-            onTakeDiscard={handleTakeDiscard}
-            onReplaceCard={handleReplaceCard}
-            onDiscardDrawn={handleDiscardDrawn}
-            onCallCabo={handleCallCabo}
-            onPeekOwnCard={handlePeekOwnCard}
-            onPeekOpponentCard={handlePeekOpponentCard}
-            onSwitchCards={handleSwitchCards}
-            onToggleSpecialPowerMenu={handleToggleSpecialPowerMenu}
-            onLeaveGame={handleLeaveGame}
-          />
-        )}
-
-        {gameState.screen === 'game-over' && gameState.currentGame && (
-          <GameOverScreen 
-            game={gameState.currentGame}
-            onPlayAgain={handlePlayAgain}
-            onBackToMenu={handleBackToMenu}
-          />
-        )}
-      </div>
-    </div>
-  );
-};
+  const playing = game?.state === 'playing' || game?.state === 'memorizing';
+  const close = () => setPopup(null);
+  return <div className={`app ${playing ? 'at-table' : ''}`}>
+    <header className="topbar">
+      {!game ? <div className="brand"><img src="/mark.svg" alt=""/>Cabo</div> :
+        <button className="link leave" onClick={() => setPopup('leave')}><Icon name="leave"/> Leave</button>}
+      {game && game.state !== 'lobby' && <RoomCode code={game.code}/>}
+      <nav aria-label="Game tools">
+        <button className="link guide" aria-label="How to play" onClick={() => setPopup('rules')}><Icon name="book"/>How to play</button>
+        <button className="sound" title={sound ? 'Mute turn sounds' : 'Enable turn sounds'}
+          aria-label="Turn sounds" aria-pressed={sound} onClick={toggleSound}>
+          <Icon name={sound ? 'sound' : 'muted'} size={21}/>
+        </button>
+      </nav>
+    </header>
+    {!game && <Menu send={send} connected={connected} error={error} clearError={() => setError('')}/>}
+    {game && me && (game.state === 'lobby' ? <Lobby game={game} me={me} send={send}/> :
+      game.state === 'memorizing' ? <OpeningPeek game={game} me={me} send={send}/> :
+      playing ? <GameTable game={game} me={me} send={send} onCall={() => setPopup('cabo')}/> :
+      <Results game={game} me={me} send={send}/>)}
+    {!game && <footer>
+      <span className={`connection ${connected ? 'online' : ''}`} role="status">
+        {connected ? 'Connected' : 'Connecting to server…'}
+      </span>
+      <div className="suits" aria-hidden="true">♠ <span>♥</span> ♣ <span>♦</span></div>
+    </footer>}
+    {(notice || (game && error)) && <button className="toast" onClick={() => {setNotice(''); setError('');}}>
+      <span role="status">{error || notice}</span><Icon name="close" size={16}/>
+    </button>}
+    {popup && <Dialog onClose={close}>
+      {popup === 'rules' ? <Rules/> : <>
+        <h2 id="popup-title">{popup === 'cabo' ? 'Call Cabo?' : 'Leave this room?'}</h2>
+        <p>{popup === 'cabo' ? 'Your cards will be protected. Finish this turn, then everyone else gets one last turn.' :
+          playing ? 'You won’t be able to rejoin this round.' : 'You’ll go back to the main menu.'}</p>
+        <div className="row">
+          <button className="btn primary" onClick={() => { send(popup === 'cabo' ? 'CALL_CABO' : 'LEAVE_GAME'); close(); }}>
+            {popup === 'cabo' ? 'Call Cabo' : 'Leave room'}
+          </button>
+          <button className="link" onClick={close}>Cancel</button>
+        </div>
+      </>}
+    </Dialog>}
+  </div>;
+}
 
 export default CaboCardGame;

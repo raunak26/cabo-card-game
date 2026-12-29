@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 250" fill="none" stroke="#fff1d1">
+  <defs>
+    <pattern id="tile" patternUnits="userSpaceOnUse" width="32" height="40" x="10" y="5">
+      <path d="M0 0 32 40M32 0 0 40" stroke-width="1.5"/>
+      <path d="M16 13 21 20 16 27 11 20Z" fill="#fff1d1"/>
+      <circle r="4" fill="#b8271d"/>
+    </pattern>
+    <g id="rays" stroke-width="2.2">
+      <path d="M90 70v14m0 82v14M46 125h10m68 0h10M59 89l8 10m46 52 8 10m-62 0 8-10m46-52 8-10"/>
+      <path d="M90 89c-10 15-29 20-29 37 0 15 17 19 26 9-2 12-6 19-12 23h30c-6-4-10-11-12-23 9 10 26 6 26-9 0-17-19-22-29-37Z" fill="#fff1d1"/>
+      <g fill="#b8271d" stroke="none">
+        <ellipse cx="83" cy="121" rx="5" ry="8" transform="rotate(-14 83 121)"/>
+        <ellipse cx="97" cy="121" rx="5" ry="8" transform="rotate(-14 97 121)"/>
+      </g>
+    </g>
+  </defs>
+  <rect width="180" height="250" rx="8" fill="#bf3026" stroke="none"/>
+  <rect x="5" y="5" width="170" height="240" rx="6" stroke-width="2"/>
+  <rect x="10" y="10" width="160" height="230" rx="3" fill="url(#tile)" stroke-width="2"/>
+  <path d="M90 36 158 125 90 214 22 125Z" fill="#bf3026" stroke-width="4"/>
+  <path d="M90 46 150 125 90 204 30 125Z" stroke-width="1.5"/>
+  <use href="#rays"/>
+</svg>
