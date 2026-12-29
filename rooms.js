@@ -222,6 +222,14 @@ function attachRooms(server, queue, { pollMs, heartbeatMs = 25000, timeoutMs = R
         throw new MoveError('You are not in this game');
       }
       const original = room.latest;
+      // The draw has already been committed and broadcast by this worker.
+      // A retry needs only the owner's private view, not another queue poll.
+      if (message.type === 'DRAW_CARD' && original.game.drawnCard &&
+          original.game.currentPlayerId === seat.id && original.game.turnId === message.turnId &&
+          member(original, seat)) {
+        seat.send(view(original.game, seat.id, { type: 'GAME_UPDATED' }, seat.id));
+        return;
+      }
       await room.run(() => room.commit(state => {
         const session = member(state, seat);
         if (!session) throw new MoveError('This seat expired');
@@ -256,7 +264,12 @@ function attachRooms(server, queue, { pollMs, heartbeatMs = 25000, timeoutMs = R
         if (inFlight) {
           if (message?.type === 'DRAW_CARD' && inFlight.type === 'DRAW_CARD' &&
               message.turnId === inFlight.turnId) return;
-          return seat.send({ type: 'ERROR', message: 'Wait for your last move to finish.' });
+          // sync() may publish the draw before the previous commit returns.
+          // Queue one follow-up behind it; room.run still checks the snapshot.
+          const game = seat.room?.latest.game;
+          const afterDraw = inFlight.type === 'DRAW_CARD' && game?.drawnCard &&
+            game.currentPlayerId === seat.id && ['REPLACE_CARD', 'DISCARD_DRAWN', 'MATCH_DISCARD'].includes(message?.type);
+          if (!afterDraw) return seat.send({ type: 'ERROR', message: 'Wait for your last move to finish.' });
         }
         inFlight = message;
         await handle(message, receivedAt);

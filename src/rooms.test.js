@@ -30,9 +30,9 @@ const newDeck = () => (
   '4♥ 5♥ 6♥ 8♥ 4♣ 5♣ 6♣ 8♣ 4♦ 5♦ 6♦ 8♦ 9♠ 9♥ 9♦ 9♣ K♦ 7♦'
 ).split(' ').reverse().map(face => ({ value: face.slice(0, -1), suit: face.slice(-1) }));
 
-let servers, sockets, gameCode;
+let servers, sockets, gameCode, queue;
 beforeEach(async () => {
-  const queue = testQueue();
+  queue = testQueue();
   sockets = [];
   servers = [http.createServer(), http.createServer()];
   for (const server of servers) {
@@ -133,6 +133,36 @@ test('two workers: concurrent moves, private seat recovery and end-of-round reve
   resumed.send('LEAVE_GAME');
   await resumed.read('GAME_LEFT');
   expect((await b.read('PLAYER_LEFT')).game.players).toHaveLength(1);
+});
+
+test('a slow duplicate draw cannot block using the card the player has already seen', async () => {
+  const a = await connect(0, 'Amy');
+  const b = await connect(1, 'Ben');
+  a.send('CREATE_GAME');
+  gameCode = (await a.read('GAME_CREATED')).gameCode;
+  b.send('JOIN_GAME');
+  await a.read('GAME_JOINED');
+  a.send('START_GAME');
+  await a.read('GAME_STARTED');
+  a.send('HIDE_CARDS', { round: 1 });
+  await a.read('GAME_UPDATED');
+  b.send('HIDE_CARDS', { round: 1 });
+  const { game } = await a.read('GAME_UPDATED');
+  a.send('DRAW_CARD', { turnId: game.turnId });
+  const draw = await a.read('CARD_DRAWN');
+  expect(draw.game.drawnCard.value).toBe('A');
+
+  const receive = queue.receive;
+  queue.receive = async (...args) => {
+    await new Promise(resolve => setTimeout(resolve, 25));
+    return receive(...args);
+  };
+  a.send('DRAW_CARD', { turnId: game.turnId });
+  a.send('DISCARD_DRAWN');
+  const played = await a.read('CARD_DISCARDED');
+  expect(played.game.discardPile.at(-1)).toEqual(draw.game.drawnCard);
+  expect(played.game.deck).toEqual(draw.game.deck);
+  expect(played.game.currentPlayerId).toBe('Ben');
 });
 
 test('concurrent joins across workers retain both seats', async () => {
