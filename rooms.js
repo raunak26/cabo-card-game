@@ -214,6 +214,10 @@ function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeout
           session.seen = Date.now();
           state.actor = seat.id;
           state.event = applyMove(state.game, message);
+          if (!state.event) {
+            seat.send(view(state.game, seat.id, { type: 'GAME_UPDATED' }, seat.id));
+            return;
+          }
         }
         return state;
       }));

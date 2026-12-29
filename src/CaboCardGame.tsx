@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Logo, TableArt } from './DeckArt';
 
 interface Card {
@@ -558,10 +558,28 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
   </main>;
 }
 
-function Results({ game, me, send }: ScreenProps) {
+function Results({ game, me, send, connected }: ScreenProps & { connected: boolean }) {
   const winners = game.results.filter(p => p.rank === 1);
   const ready = game.players.filter(p => p.readyForRematch);
   const alone = game.players.length === 1;
+  const [vote, setVote] = useState<'idle' | 'pending' | 'failed'>('idle');
+  const pending = vote === 'pending' && !me.readyForRematch;
+
+  // Only retry this round's vote. A new deal unmounts Results, and a resumed
+  // seat returns its current ready flag before connected becomes true.
+  useEffect(() => {
+    if (!pending || !connected) return;
+    let attempts = 0;
+    let timer: number;
+    function submit() {
+      send('PLAY_AGAIN', { round: game.round });
+      attempts++;
+      timer = window.setTimeout(attempts < 3 ? submit : () => setVote('failed'), 2500 * attempts);
+    }
+    submit();
+    return () => window.clearTimeout(timer);
+  }, [pending, connected, game.round, send]);
+
   return <main className="waiting">
     <TableArt/>
     <section className="room results">
@@ -579,10 +597,11 @@ function Results({ game, me, send }: ScreenProps) {
       <p role="status">{alone ? 'Return to the lobby to invite another player.' :
         ready.length ? `Ready: ${ready.map(p => p.name).join(', ')} (${ready.length}/${game.players.length})` :
         'The next deal starts when everyone is ready.'}</p>
-      <button className="btn primary" disabled={me.readyForRematch} onClick={() => send('PLAY_AGAIN')}>
-        {alone ? 'Return to lobby' : me.readyForRematch ? 'Waiting for players' : 'Play again'} <Icon name="arrow"/>
+      {vote === 'failed' && !me.readyForRematch && <p role="alert">No confirmation from the table. Please try again.</p>}
+      <button className="btn primary" disabled={me.readyForRematch || pending} onClick={() => setVote('pending')}>
+        {pending ? 'Sending…' : alone ? 'Return to lobby' : me.readyForRematch ? 'Waiting for players' : 'Play again'} <Icon name="arrow"/>
       </button>
-      <button className="link" onClick={() => send('LEAVE_GAME')}>Back to menu</button>
+      <button className="link" onClick={() => { setVote('idle'); send('LEAVE_GAME'); }}>Back to menu</button>
     </section>
   </main>;
 }
@@ -724,12 +743,13 @@ function CaboCardGame() {
     };
   }, [playerId]);
 
-  const send: Send = (type, payload) => {
+  const gameCode = game?.code;
+  const send = useCallback<Send>((type, payload) => {
     if (!connected || socket.current?.readyState !== WebSocket.OPEN) return;
     setError('');
     setNotice('');
-    socket.current.send(JSON.stringify({ type, gameCode: game?.code, ...payload, playerId }));
-  };
+    socket.current.send(JSON.stringify({ type, gameCode, ...payload, playerId }));
+  }, [connected, gameCode, playerId]);
   const playing = game?.state === 'playing' || game?.state === 'memorizing';
   const close = () => setPopup(null);
   return <div className={`app ${playing ? 'at-table' : ''}`}>
@@ -749,7 +769,7 @@ function CaboCardGame() {
     {game && me && (game.state === 'lobby' ? <Lobby game={game} me={me} send={send}/> :
       game.state === 'memorizing' ? <OpeningPeek game={game} me={me} send={send}/> :
       playing ? <GameTable game={game} me={me} send={send} onCall={() => setPopup('cabo')}/> :
-      <Results game={game} me={me} send={send}/>)}
+      <Results key={game.round} game={game} me={me} send={send} connected={connected}/>)}
     {!game && <footer>
       <span className={`connection ${connected ? 'online' : ''}`} role="status">
         {connected ? 'Connected' : 'Connecting to server…'}

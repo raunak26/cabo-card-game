@@ -109,6 +109,17 @@ test('two workers: concurrent moves, private seat recovery and end-of-round reve
   const result = await resumed.read('CARD_REPLACED');
   expect(result.game.state).toBe('finished');
   expect(result.game.results).toEqual((await b.read('CARD_REPLACED')).game.results);
+  b.send('PLAY_AGAIN', { round: 1 });
+  const waiting = await b.read('GAME_UPDATED');
+  expect((await resumed.read('GAME_UPDATED')).game).toEqual(waiting.game);
+  b.send('PLAY_AGAIN', { round: 1 });
+  expect((await b.read('GAME_UPDATED')).game).toEqual(waiting.game);
+  resumed.send('PLAY_AGAIN', { round: 1 });
+  const next = await resumed.read('GAME_STARTED');
+  expect(next.game.round).toBe(2);
+  expect((await b.read('GAME_STARTED')).game.round).toBe(2);
+  resumed.send('PLAY_AGAIN', { round: 1 });
+  expect((await resumed.read('GAME_UPDATED')).game).toEqual(next.game);
   resumed.send('LEAVE_GAME');
   await resumed.read('GAME_LEFT');
   expect((await b.read('PLAYER_LEFT')).game.players).toHaveLength(1);

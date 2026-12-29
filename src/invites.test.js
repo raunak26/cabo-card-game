@@ -31,10 +31,66 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  jest.useRealTimers();
   document.body.replaceChildren();
   window.WebSocket = originalSocket;
   delete navigator.clipboard;
   delete global.IS_REACT_ACT_ENVIRONMENT;
+});
+
+function openResults() {
+  jest.useFakeTimers();
+  openMenu('/');
+  act(() => document.querySelector('.roll').click());
+  act(() => button('Create room').click());
+  const { playerId } = JSON.parse(socket.send.mock.calls[0][0]);
+  enterLobby('GAME_CREATED');
+  const game = {
+    code: 'A12BCD', state: 'finished', round: 1, results: [],
+    players: Array.from({ length: 8 }, (_, i) => ({
+      id: i === 0 ? playerId : String(i), name: 'Player ' + i, readyForRematch: i !== 0
+    }))
+  };
+  receive({ type: 'GAME_UPDATED', game });
+  socket.send.mockClear();
+  return game;
+}
+
+test('one click at 7/8 retries a missing confirmation and stops on the new deal', () => {
+  const game = openResults();
+  act(() => button('Play again').click());
+  const vote = expect.objectContaining({ type: 'PLAY_AGAIN', round: 1, gameCode: game.code });
+  expect(JSON.parse(socket.send.mock.calls[0][0])).toEqual(vote);
+  expect(document.querySelector('.results .primary').disabled).toBe(true);
+  receive({ type: 'GAME_UPDATED', game });
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  act(() => jest.advanceTimersByTime(3000));
+  expect(socket.send).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(socket.send.mock.calls[1][0])).toEqual(vote);
+  receive({ type: 'GAME_STARTED', game: { ...game, state: 'memorizing', round: 2,
+    players: game.players.map(p => ({ ...p, readyForRematch: false, cards: [null, null, null, null] })) } });
+  act(() => jest.advanceTimersByTime(30000));
+  expect(socket.send).toHaveBeenCalledTimes(2);
+  expect(button('Hide my cards')).toBeDefined();
+});
+
+test('a rematch click during a disconnect waits for seat recovery, then sends once', () => {
+  const game = openResults();
+  act(() => socket.onclose());
+  act(() => button('Play again').click());
+  expect(socket.send).not.toHaveBeenCalled();
+  act(() => jest.advanceTimersByTime(500));
+  act(() => socket.onopen());
+  expect(JSON.parse(socket.send.mock.calls[0][0]).type).toBe('RESUME');
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  receive({ type: 'GAME_UPDATED', game, token: 'private-seat' });
+  expect(JSON.parse(socket.send.mock.calls[1][0])).toMatchObject({ type: 'PLAY_AGAIN', round: 1 });
+  receive({ type: 'GAME_UPDATED', game: { ...game, players: game.players.map((p, i) => ({
+    ...p, readyForRematch: i !== 1
+  })) } });
+  act(() => jest.advanceTimersByTime(30000));
+  expect(socket.send).toHaveBeenCalledTimes(2);
+  expect(button('Waiting for players').disabled).toBe(true);
 });
 
 test('the lobby copies only the origin and room code, with a manual fallback', async () => {

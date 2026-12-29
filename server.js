@@ -362,10 +362,18 @@ function applyMove(game, message, newDeck = createDeck) {
     }
 
     case 'PLAY_AGAIN': {
+      // A retried vote may arrive after the next deal. Acknowledge it with
+      // the sender's current view, without mutating or rebroadcasting the game.
+      if (Number.isInteger(message.round) && message.round < game.round) return null;
+      if (message.round !== undefined && message.round !== game.round) {
+        throw new MoveError('Invalid rematch round');
+      }
       if (game?.state !== 'finished') {
         throw new MoveError('Finish the current round first');
       }
-      getPlayer(game, message.playerId).readyForRematch = true;
+      const player = getPlayer(game, message.playerId);
+      if (player.readyForRematch) return null;
+      player.readyForRematch = true;
       return updateRoster(game, newDeck, 'GAME_UPDATED');
     }
 
@@ -718,6 +726,7 @@ function createServer({ port = 8080, newDeck = createDeck } = {}) {
         }
         const game = games.get(gameCode);
         const event = applyMove(game, message, newDeck);
+        if (!event) return send(ws, view(game, playerId, { type: 'GAME_UPDATED' }, playerId));
         if (type === 'JOIN_GAME') clients.set(ws, { game, playerId });
         broadcast(game, event, playerId);
       } catch (error) {

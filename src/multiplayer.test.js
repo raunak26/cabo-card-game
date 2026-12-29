@@ -233,6 +233,25 @@ test('tied 18-point hands share first place, and both must ready up for a clean 
   expect(again.state).toBe('finished');
 });
 
+test('replaying a rematch vote cannot deal twice, reopen a peek or vote in the next round', async () => {
+  await start(tiedDeal);
+  await finish();
+  const vote = { round: 1 };
+  const [waiting] = await move(1, 'PLAY_AGAIN', vote);
+  expect(await move(1, 'PLAY_AGAIN', vote, [1])).toEqual([waiting]);
+  const [dealt] = await move(0, 'PLAY_AGAIN', vote);
+  expect(dealt.round).toBe(2);
+  expect(await move(0, 'PLAY_AGAIN', vote, [0])).toEqual([dealt]);
+  const [hiddenHand] = await move(0, 'HIDE_CARDS', { round: 2 });
+  expect(await move(0, 'PLAY_AGAIN', vote, [0])).toEqual([hiddenHand]);
+  await move(1, 'HIDE_CARDS', { round: 2 });
+  const [finished] = await finish();
+  expect(await move(0, 'PLAY_AGAIN', vote, [0])).toEqual([finished]);
+  const [next] = await move(1, 'PLAY_AGAIN', { round: 2 });
+  expect(next.state).toBe('finished');
+  expect(next.players.map(p => p.readyForRematch)).toEqual([false, true]);
+});
+
 test.each([['9♠', 'PEEK_OPPONENT_CARD'], ['J♣', 'SWITCH_CARDS'], ['K♣', 'GUIDED_PEEK']])(
   'Cabo blocks %s and matches, then exactly one opponent turn finishes the game',
   async (lastCard, action) => {
