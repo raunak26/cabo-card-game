@@ -219,6 +219,22 @@ test('matching away an inspected card cancels the swap rather than switching its
 
 const tiedDeal = 'A♥ 2♠ 3♦ Q♠ K♦ 2♥ 4♥ K♣ 5♠ 6♠ 4♠';
 
+test('a delayed draw does not take another card, including on the next lap', async () => {
+  const [initial] = await start(tiedDeal);
+  const request = { turnId: initial.turnId };
+  expect(request.turnId).toBeTruthy();
+  const [draw, observer] = await move(0, 'DRAW_CARD', request);
+  expect(draw.deck).toHaveLength(initial.deck.length - 1);
+  expect(observer.drawnCard).toBeNull();
+  expect(await move(0, 'DRAW_CARD', request, [0])).toEqual([draw]);
+  await move(0, 'DISCARD_DRAWN');
+  const [next] = await discard(1);
+  expect(next.currentPlayerId).toBe(initial.currentPlayerId);
+  expect(next.turnId).not.toBe(initial.turnId);
+  expect(await move(0, 'DRAW_CARD', request, [0])).toEqual([next]);
+  expect(next.drawnCard).toBeNull();
+});
+
 test('local server restores a private draw and revokes the token on explicit leave', async () => {
   await openRound(tiedDeal, 2, 2000);
   await move(1, 'LEAVE_GAME');

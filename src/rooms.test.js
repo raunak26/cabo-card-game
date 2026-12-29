@@ -94,11 +94,16 @@ test('two workers: concurrent moves, private seat recovery and end-of-round reve
     expect(game.players.flatMap(p => p.cards).filter(Boolean)).toHaveLength(0);
   }
   a.send('CALL_CABO');
-  await a.read('CABO_CALLED');
-  a.send('DRAW_CARD');
+  const { game: called } = await a.read('CABO_CALLED');
+  const request = { turnId: called.turnId };
+  a.send('DRAW_CARD', request);
+  a.send('DRAW_CARD', request);
   const draw = await a.read('CARD_DRAWN');
   expect(draw.game.drawnCard).toBeTruthy();
+  expect(draw.game.deck).toHaveLength(called.deck.length - 1);
   expect((await b.read('CARD_DRAWN')).game.drawnCard).toBeNull();
+  a.send('DRAW_CARD', request);
+  expect((await a.read('GAME_UPDATED')).game).toEqual(draw.game);
   a.ws.terminate();
   const resumed = await connect(1, 'Amy');
   resumed.send('RESUME', { token: joined.token });

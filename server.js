@@ -267,11 +267,13 @@ function finishGame(game) {
   game.matchRace = null;
   game.handoff = null;
   game.currentPlayerId = null;
+  game.turnId = null;
   game.drawnCard = null;
   game.pendingAction = null;
 }
 
 function completeTurn(game, completedPlayerId) {
+  game.turnId = randomUUID();
   game.drawnCard = null;
   game.pendingAction = null;
 
@@ -336,6 +338,7 @@ function createGame(code, hostId, hostName) {
     ],
     state: 'lobby',
     currentTurn: 0,
+    turnId: null,
     deck: [],
     discardPile: [],
     matchId: null,
@@ -389,6 +392,7 @@ function returnToLobby(game) {
 function updateRoster(game, newDeck, event) {
   if (game.state === 'memorizing' && game.players.every((p) => p.memorized)) {
     game.state = 'playing';
+    game.turnId = randomUUID();
     game.currentPlayerId = game.players[0].id;
     discard(game, drawFromDeck(game));
   }
@@ -439,6 +443,13 @@ function removePlayer(game, playerId, newDeck) {
 
 // Apply one command synchronously, independent of where the players are connected.
 function applyMove(game, message, newDeck = createDeck, receivedAt = Date.now()) {
+  // A retry acknowledges the latest private view without drawing again,
+  // even when the same seat is active on a later lap or in a rematch.
+  if (message.type === 'DRAW_CARD' && message.turnId !== undefined && game) {
+    if (message.turnId !== game.turnId) return null;
+    assertCurrentPlayerTurn(game, message.playerId);
+    if (game.drawnCard || game.pendingAction || game.matchRace || game.handoff) return null;
+  }
   if (message.type !== 'LEAVE_GAME') {
     if (game?.handoff && message.type !== 'GIVE_MATCH_CARD') {
       throw new MoveError('Wait for the winner to give out cards');

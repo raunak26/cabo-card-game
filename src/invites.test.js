@@ -46,6 +46,88 @@ function reloadTab(url = '/') {
   openMenu(url);
 }
 
+function openTurn() {
+  jest.useFakeTimers();
+  openMenu('/');
+  act(() => document.querySelector('.roll').click());
+  act(() => button('Create room').click());
+  const { playerId } = JSON.parse(socket.send.mock.calls[0][0]);
+  enterLobby('GAME_CREATED');
+  const game = {
+    code: 'A12BCD', state: 'playing', round: 1, turnId: 'first', currentPlayerId: playerId,
+    players: [playerId, 'other'].map(id => ({ id, name: id, cards: [null, null, null, null] })),
+    matchId: 'discard', discardPile: [{ value: '5', suit: '\u2660' }], deck: [null, null]
+  };
+  receive({ type: 'GAME_UPDATED', game });
+  socket.send.mockClear();
+  return game;
+}
+
+test('the deck and draw button share one retry and stop when a private draw arrives', () => {
+  const game = openTurn();
+  const deck = document.querySelector('button.pile');
+  act(() => deck.click());
+  expect(button('Drawing…').disabled).toBe(true);
+  expect(button('Call Cabo').disabled).toBe(true);
+  expect(deck.disabled).toBe(true);
+  act(() => deck.click());
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  act(() => jest.advanceTimersByTime(1500));
+  expect(socket.send).toHaveBeenCalledTimes(2);
+  for (const [raw] of socket.send.mock.calls) {
+    expect(JSON.parse(raw)).toMatchObject({ type: 'DRAW_CARD', turnId: 'first' });
+  }
+  receive({ type: 'GAME_UPDATED', game: { ...game, drawnCard: { value: '4', suit: '\u2660' } } });
+  act(() => jest.advanceTimersByTime(15000));
+  expect(socket.send).toHaveBeenCalledTimes(2);
+  expect(document.querySelector('h2').textContent).toBe('You drew 4\u2660');
+});
+
+test('a draw clicked offline waits for resume and a race, then sends once', () => {
+  const game = openTurn();
+  act(() => socket.onclose());
+  act(() => button('Draw card').click());
+  expect(socket.send).not.toHaveBeenCalled();
+  act(() => jest.advanceTimersByTime(500));
+  act(() => socket.onopen());
+  receive({ type: 'GAME_UPDATED', token: 'private-seat', game: {
+    ...game, matchRace: { entered: false, remainingMs: 100 }
+  } });
+  act(() => jest.advanceTimersByTime(2000));
+  expect(socket.send).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(socket.send.mock.calls[0][0]).type).toBe('RESUME');
+  receive({ type: 'MATCH_DISCARD_RESULT', game: { ...game, matchId: 'new' } });
+  expect(JSON.parse(socket.send.mock.calls[1][0])).toMatchObject({ type: 'DRAW_CARD', turnId: 'first' });
+  receive({ type: 'GAME_UPDATED', game: { ...game, turnId: 'next' } });
+  act(() => jest.advanceTimersByTime(20000));
+  expect(socket.send).toHaveBeenCalledTimes(2);
+  expect(button('Draw card').disabled).toBe(false);
+});
+
+test('a draw confirmed by a resume snapshot is not retried', () => {
+  const game = openTurn();
+  act(() => button('Draw card').click());
+  act(() => socket.onclose());
+  act(() => jest.advanceTimersByTime(500));
+  act(() => socket.onopen());
+  receive({ type: 'GAME_UPDATED', token: 'private-seat', game: {
+    ...game, drawnCard: { value: '3', suit: '\u2665' }
+  } });
+  act(() => jest.advanceTimersByTime(20000));
+  expect(socket.send.mock.calls.map(([raw]) => JSON.parse(raw).type)).toEqual(['DRAW_CARD', 'RESUME']);
+  expect(document.querySelector('h2').textContent).toBe('You drew 3\u2665');
+});
+
+test('no reply eventually offers a manual retry for this turn only', () => {
+  openTurn();
+  act(() => button('Draw card').click());
+  act(() => jest.advanceTimersByTime(30000));
+  expect(socket.send).toHaveBeenCalledTimes(3);
+  act(() => button('Retry draw').click());
+  expect(socket.send).toHaveBeenCalledTimes(4);
+  expect(JSON.parse(socket.send.mock.calls[3][0]).turnId).toBe('first');
+});
+
 test('refresh restores the same private draw without storing cards or rejoining by name', () => {
   openMenu('/?room=A12BCD');
   act(() => document.querySelector('.roll').click());

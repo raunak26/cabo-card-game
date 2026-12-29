@@ -228,9 +228,10 @@ function attachRooms(server, queue, { pollMs, heartbeatMs = 25000, timeoutMs = R
         if (message.type === 'LEAVE_GAME') {
           remove(state, seat.id);
         } else {
-          // Match attempts carry a server-issued pile ID. Retry against the
-          // same pile even if another worker has already entered the race.
-          if (!['HIDE_CARDS', 'PLAY_AGAIN', 'MATCH_DISCARD'].includes(message.type) &&
+          // The game validates pile and turn IDs independently of unrelated
+          // table changes. Position-based plays still require a fresh snapshot.
+          const scopedDraw = message.type === 'DRAW_CARD' && typeof message.turnId === 'string';
+          if (!scopedDraw && !['HIDE_CARDS', 'PLAY_AGAIN', 'MATCH_DISCARD'].includes(message.type) &&
               JSON.stringify(state.game) !== JSON.stringify(original.game)) {
             throw new MoveError('The table changed. Check your cards and try again.');
           }
@@ -246,14 +247,18 @@ function attachRooms(server, queue, { pollMs, heartbeatMs = 25000, timeoutMs = R
       }));
     }
 
-    let busy = false;
+    let inFlight;
     ws.on('message', async data => {
       const receivedAt = Date.now();
-      if (busy) return seat.send({ type: 'ERROR', message: 'Wait for your last move to finish.' });
-      busy = true;
       let message;
       try {
         message = JSON.parse(data);
+        if (inFlight) {
+          if (message?.type === 'DRAW_CARD' && inFlight.type === 'DRAW_CARD' &&
+              message.turnId === inFlight.turnId) return;
+          return seat.send({ type: 'ERROR', message: 'Wait for your last move to finish.' });
+        }
+        inFlight = message;
         await handle(message, receivedAt);
       } catch (err) {
         if (!(err instanceof MoveError)) console.error('Room request failed', err.name, err.statusCode);
@@ -266,7 +271,7 @@ function attachRooms(server, queue, { pollMs, heartbeatMs = 25000, timeoutMs = R
           message: err instanceof MoveError ? err.message : 'Cannot update the table. Try again.'
         });
       } finally {
-        busy = false;
+        if (inFlight === message) inFlight = undefined;
       }
     });
     ws.on('close', seat.detach);

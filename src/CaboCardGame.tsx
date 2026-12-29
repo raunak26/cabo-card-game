@@ -32,6 +32,7 @@ interface Game {
   results: Array<{ id: string; name: string; cards: Card[]; score: number; rank: number }>;
   state: 'lobby' | 'memorizing' | 'playing' | 'finished';
   currentTurn: number;
+  turnId: string | null;
   deck: Array<Card | null>;
   discardPile: Card[];
   matchId: string;
@@ -416,8 +417,10 @@ const actionNames: Record<PendingActionType, string> = {
   blindSwitch: 'Blind swap', guidedSwitch: 'Guided swap'
 };
 
-function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => void }) {
+function GameTable({ game, me, send, onCall, connected }: ScreenProps & { onCall: () => void; connected: boolean }) {
   const [matchingId, setMatchingId] = useState<string | null>(null);
+  const [requestedTurn, setRequestedTurn] = useState<string | null>(null);
+  const [drawFailed, setDrawFailed] = useState(false);
   const pile = useRef<HTMLDivElement>(null);
   const [own, setOwn] = useState<number | null>(null);
   const [other, setOther] = useState<Pick | null>(null);
@@ -439,7 +442,9 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
   const matching = matchingId === game.matchId && !race?.entered && !handoff;
   const paused = !!race || !!handoff;
   const canTarget = (p: Player) => p.id !== game.caboCallerId && p.cards.length > 0;
-  const canDraw = myTurn && !draw && !pending && !matching && !paused;
+  const readyToDraw = myTurn && !draw && !pending;
+  const drawing = readyToDraw && !!requestedTurn && requestedTurn === game.turnId;
+  const canDraw = readyToDraw && !drawing && !matching && !paused;
   const swap = action === 'blindSwitch' || action === 'guidedSwitch';
   const needOwn = matching || !!draw || action === 'peekOwn' || swap;
   const needOther = matching || action === 'peekOpponent' || swap;
@@ -458,6 +463,34 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
     setOther(null);
   }, [signature, game.matchId, game.caboCallerId, action, guided?.opponentId, paused]);
   useEffect(() => setMatchingId(null), [game.matchId, game.caboCallerId]);
+  useEffect(() => {
+    if (!readyToDraw || requestedTurn !== game.turnId) {
+      setRequestedTurn(null);
+      setDrawFailed(false);
+    }
+  }, [game.turnId, readyToDraw, requestedTurn]);
+
+  // A resume snapshot can already contain the draw. Only retry after
+  // recovery, on the original turn, with no card or race in progress.
+  useEffect(() => {
+    if (!drawing || !connected || paused || drawFailed) return;
+    let attempts = 0;
+    let timer: number;
+    function submit() {
+      send('DRAW_CARD', { turnId: requestedTurn });
+      attempts++;
+      timer = window.setTimeout(attempts < 3 ? submit : () => setDrawFailed(true), 1500 * attempts);
+    }
+    submit();
+    return () => window.clearTimeout(timer);
+  }, [drawing, requestedTurn, connected, paused, drawFailed, send]);
+
+  function requestDraw() {
+    setDrawFailed(false);
+    // Rooms opened before the turn-ID rollout support a single send only.
+    if (!game.turnId) send('DRAW_CARD');
+    else setRequestedTurn(game.turnId);
+  }
   function execute(type: MessageType, payload?: Record<string, unknown>) {
     resetSelection();
     send(type, payload);
@@ -597,10 +630,14 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
     }
     return <>
       <h2>Your turn</h2>
-      <p>{game.caboCallerId ? 'Draw a card to play your last turn.' : 'Draw from the deck, or call Cabo before drawing.'}</p>
+      <p>{drawing ? drawFailed ? 'No response from the table. Retry to check your draw.' :
+        connected ? 'Waiting for your card…' : 'Your draw will resume when you reconnect.' :
+        game.caboCallerId ? 'Draw a card to play your last turn.' : 'Draw from the deck, or call Cabo before drawing.'}</p>
       <div className="row">
-        <button className="btn primary" onClick={() => execute('DRAW_CARD')}>Draw card <Icon name="arrow" size={18}/></button>
-        {!game.caboCallerId && <button className="btn secondary" onClick={onCall}>Call Cabo</button>}
+        <button className="btn primary" disabled={drawing && !drawFailed} onClick={requestDraw}>
+          {drawing ? drawFailed ? 'Retry draw' : 'Drawing…' : 'Draw card'} <Icon name="arrow" size={18}/>
+        </button>
+        {!game.caboCallerId && <button className="btn secondary" disabled={drawing} onClick={onCall}>Call Cabo</button>}
       </div>
     </>;
   }
@@ -614,7 +651,7 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
     <section className="play-area">
       <div className="piles">
         <button className="pile" aria-label={`Draw from deck, ${game.deck.length} left`} disabled={!canDraw}
-          onClick={() => execute('DRAW_CARD')}>
+          onClick={requestDraw}>
           <CardFace card={null}/><small>Deck · {game.deck.length}</small>
         </button>
         <div className="pile" ref={pile}>
@@ -626,7 +663,7 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
       </div>
       <div className="action-area">
         <div className="instruction" aria-live="polite">{controls()}</div>
-        {!matching && !handoff && !race?.entered && <button className="match-link" disabled={!me.cards.length}
+        {!matching && !handoff && !race?.entered && <button className="match-link" disabled={!me.cards.length || drawing}
           onClick={() => {resetSelection(); setMatchingId(game.matchId);}}>
           <Icon name="cards" size={18}/>Match {getCardDisplay(top)}
         </button>}
@@ -867,7 +904,7 @@ function CaboCardGame() {
     {!game && !restoring && <Menu send={send} connected={connected} error={error} clearError={() => setError('')}/>}
     {game && me && (game.state === 'lobby' ? <Lobby game={game} me={me} send={send}/> :
       game.state === 'memorizing' ? <OpeningPeek game={game} me={me} send={send}/> :
-      playing ? <GameTable game={game} me={me} send={send} onCall={() => setPopup('cabo')}/> :
+      playing ? <GameTable game={game} me={me} send={send} connected={connected} onCall={() => setPopup('cabo')}/> :
       <Results key={game.round} game={game} me={me} send={send} connected={connected}/>)}
     {!game && !restoring && <footer>
       <span className={`connection ${connected ? 'online' : ''}`} role="status">
