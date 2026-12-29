@@ -441,6 +441,7 @@ dialog::backdrop { background: #1f1a12a1; }
 }
 .piles { display: flex; gap: 16px; align-items: center; justify-content: center; }
 .pile {
+  position: relative;
   --size: clamp(72px, min(8vw,14vh), 120px);
   display: grid;
   justify-items: center;
@@ -449,6 +450,17 @@ dialog::backdrop { background: #1f1a12a1; }
 }
 .piles:has(.fresh) .pile { --size: clamp(60px, min(7vw,13vh), 96px); }
 .pile small { font-weight: 700; font-size: .82rem; }
+.race-clock {
+  position: absolute;
+  bottom: -9px;
+  width: 100%;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--gold);
+  transform-origin: left;
+  animation: close-race linear forwards;
+}
+@keyframes close-race { to { transform: scaleX(0); } }
 .pile .back { box-shadow: 0 3px var(--card), 0 5px var(--ink), 0 7px var(--card), 0 9px var(--ink); }
 .pile:enabled:hover { color: var(--gold); }
 .pile:enabled:hover .back { transform: translateY(-4px); }

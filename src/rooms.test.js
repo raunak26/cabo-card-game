@@ -25,13 +25,18 @@ function testQueue() {
   };
 }
 
+const newDeck = () => (
+  '7♠ A♠ 2♠ 3♠ 7♥ A♥ 2♥ 3♥ 7♣ A♣ 2♣ 3♣ 4♠ 5♠ 6♠ 8♠ ' +
+  '4♥ 5♥ 6♥ 8♥ 4♣ 5♣ 6♣ 8♣ 4♦ 5♦ 6♦ 8♦ 9♠ 9♥ 9♦ 9♣ K♦ 7♦'
+).split(' ').reverse().map(face => ({ value: face.slice(0, -1), suit: face.slice(-1) }));
+
 let servers, sockets, gameCode;
 beforeEach(async () => {
   const queue = testQueue();
   sockets = [];
   servers = [http.createServer(), http.createServer()];
   for (const server of servers) {
-    attachRooms(server, queue, { pollMs: 10 });
+    attachRooms(server, queue, { pollMs: 10, newDeck });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
   }
@@ -136,6 +141,68 @@ test('concurrent joins across workers retain both seats', async () => {
   await a.read('GAME_JOINED');
   const { game } = await a.read('GAME_JOINED');
   expect(game.players.map(p => p.name).sort()).toEqual(['Amy', 'Ben', 'Cleo']);
+});
+
+test('eight seats across workers: one discard, two gifts and a refresh between them', async () => {
+  const people = ['Amy', 'Ben', 'Cleo', 'Dee', 'Eli', 'Fay', 'Gus', 'Hal'];
+  const clients = await Promise.all(people.map((name, i) => connect(i % 2, name)));
+  const [a, b, c] = clients;
+  a.send('CREATE_GAME');
+  const host = await a.read('GAME_CREATED');
+  gameCode = host.gameCode;
+  for (const player of clients.slice(1)) {
+    player.send('JOIN_GAME');
+    await player.read('GAME_JOINED');
+    await a.read('GAME_JOINED');
+  }
+  a.send('START_GAME');
+  for (const player of clients) {
+    await player.read('GAME_STARTED');
+    player.send('HIDE_CARDS', { round: 1 });
+    await a.read('GAME_UPDATED');
+  }
+  // A private draw is not a match target until it hits the discard pile.
+  a.send('DRAW_CARD');
+  const drawn = await a.read('CARD_DRAWN');
+  expect(drawn.game.drawnCard.value).toBe('7');
+  a.send('DISCARD_DRAWN');
+  const { game } = await a.read('ACTION_PENDING');
+  await b.read('ACTION_PENDING');
+  const match = targetPlayerId => ({ targetPlayerId, targetCardIndex: 0, matchId: game.matchId });
+  a.send('MATCH_DISCARD', match('Amy'));
+  const entered = await a.read('MATCH_PENDING');
+  expect(entered.game.matchRace.entered).toBe(true);
+  b.send('MATCH_DISCARD', match('Ben'));
+  c.send('MATCH_DISCARD', match('Cleo'));
+  const results = await Promise.all(clients.map(client => client.read('MATCH_DISCARD_RESULT')));
+  const won = results[0].game;
+  expect(won.discardPile.at(-1)).toEqual({ value: '7', suit: '♠' });
+  expect(won.handoff.winnerId).toBe('Amy');
+  expect([...won.handoff.recipients].sort()).toEqual(['Ben', 'Cleo']);
+  expect(won.players.map(p => p.cards.length)).toEqual([3,4,4,4,4,4,4,4]);
+  expect(results.every(r => JSON.stringify(r.game) === JSON.stringify(won))).toBe(true);
+  const [first, second] = won.handoff.recipients;
+  a.send('GIVE_MATCH_CARD', { matchId: won.matchId, recipientId: first, cardIndex: 1 });
+  const given = await a.read('MATCH_CARD_GIVEN');
+  expect(given.game.handoff.recipients).toEqual([second]);
+  a.ws.terminate();
+  const resumed = await connect(1, 'Amy');
+  resumed.send('RESUME', { token: host.token });
+  expect((await resumed.read('GAME_UPDATED')).game).toEqual(given.game);
+  resumed.send('GIVE_MATCH_CARD', { matchId: won.matchId, recipientId: second, cardIndex: 0 });
+  const final = (await resumed.read('MATCH_CARD_GIVEN')).game;
+  expect(final.players.map(p => p.cards.length)).toEqual([1,5,5,4,4,4,4,4]);
+  expect(final.players.flatMap(p => p.cards).every(c => c === null)).toBe(true);
+  expect(final.handoff).toBeNull();
+  expect(final.pendingAction.type).toBe('peekOwn');
+  resumed.send('PEEK_OWN_CARD', { cardIndex: 0 });
+  expect((await resumed.read('CARD_PEEKED')).card).toEqual({ value: '3', suit: '♠' });
+  b.send('MATCH_DISCARD', match('Ben'));
+  expect((await b.read('ERROR')).message).toMatch(/pile changed/);
+  b.send('MATCH_DISCARD', { ...match('Ben'), matchId: final.matchId });
+  const next = (await b.read('MATCH_DISCARD_RESULT')).game;
+  expect(next.players[1].cards).toHaveLength(4);
+  expect(next.discardPile.at(-1)).toEqual({ value: '7', suit: '♥' });
 });
 
 test('refresh takes over one seat across workers and never repeats a hidden opening peek', async () => {

@@ -13,8 +13,26 @@ Online multiplayer Cabo built with React, TypeScript, and a small WebSocket serv
 - J/Q blind-switch one of your cards with another player's card.
 - Black king lets you inspect both cards before choosing whether to switch.
 - After drawing, you either keep the card by swapping it into your hand or discard it for its action. You cannot do both.
-- Players can try to match the top discard by rank only. Wrong guesses draw a penalty card.
+- Players can race to match the public top discard by rank only, even out of turn. A private draw never changes the match target.
 - After Cabo is called, every other player gets exactly one turn, then all cards reveal and scores are counted.
+
+## Matching
+Choose **Match**, then tap a face-down card in your hand or an unprotected
+opponent's hand. The tap submits immediately. A wrong guess adds one hidden
+card to your own hand, not the opponent's.
+
+The first correct attempt starts a 500 ms race. Only the fastest correct
+card goes on the pile. Other correct players keep their cards and each
+receive one chosen card from the winner, in arrival order. If the winner
+used an opponent's card, that opponent gets a replacement first. Nobody
+gets two cards in the same race, and gifts stop if the winner runs out.
+The turn resumes and matching reopens on the new top card after all gifts.
+Refreshing the original tab preserves the next handoff.
+
+The server uses WebSocket receipt times, not browser clocks. A unique ID
+prevents late taps from being applied to the next discard. Production
+workers allow a short interval for in-flight queue writes before resolving
+the race. Network and queue latency can still affect close calls.
 
 ## Run Locally
 Install dependencies:

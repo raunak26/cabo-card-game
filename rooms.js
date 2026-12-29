@@ -1,8 +1,10 @@
 const { randomUUID } = require('node:crypto');
 const { WebSocketServer, WebSocket } = require('ws');
-const { roomCode, validateEntry, createGame, applyMove, MoveError, view, REJOIN_MS } = require('./server');
+const { roomCode, validateEntry, createGame, applyMove, resolveMatch, MoveError, view, REJOIN_MS } = require('./server');
 
 const TTL = 3600;
+// Allow in-flight writes to reach the log without extending the entry deadline.
+const SETTLE_MS = 100;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const codePattern = /^[0-9A-Z]{6}$/;
 
@@ -86,7 +88,7 @@ function remove(snapshot, id) {
   snapshot.event = applyMove(snapshot.game, { type: 'LEAVE_GAME', playerId: id });
 }
 
-function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeoutMs = REJOIN_MS + heartbeatMs } = {}) {
+function attachRooms(server, queue, { pollMs, heartbeatMs = 25000, timeoutMs = REJOIN_MS + heartbeatMs, newDeck } = {}) {
   const rooms = new Map();
   const wss = new WebSocketServer({
     server, maxPayload: 4096,
@@ -95,12 +97,27 @@ function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeout
 
   function schedule(room) {
     if (room.timer || !room.seats.size) return;
+    const game = room.latest.game;
+    const interval = pollMs ?? (game.state === 'playing' ? 100 : 600);
+    const delay = game.matchRace
+      ? Math.min(interval, Math.max(0, game.matchRace.closesAt + SETTLE_MS - Date.now()))
+      : interval;
     room.timer = setTimeout(async () => {
       try {
         await room.run(async () => {
           if (!room.seats.size) return;
           await room.sync();
           const now = Date.now();
+          const race = room.latest.game.matchRace;
+          if (race && now >= race.closesAt + SETTLE_MS) {
+            await room.commit(state => {
+              const event = resolveMatch(state.game, now - SETTLE_MS);
+              if (!event) return;
+              state.event = event;
+              state.actor = event.playerId;
+              return state;
+            });
+          }
           if (now < room.nextHeartbeat) return;
           room.nextHeartbeat = now + heartbeatMs;
           await room.commit(state => {
@@ -123,7 +140,7 @@ function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeout
         room.timer = null;
         schedule(room);
       }
-    }, pollMs);
+    }, delay);
     room.timer.unref();
   }
 
@@ -198,7 +215,7 @@ function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeout
       }
     }
 
-    async function handle(message) {
+    async function handle(message, receivedAt) {
       if (['CREATE_GAME', 'JOIN_GAME', 'RESUME'].includes(message.type)) return enter(message);
       const room = seat.room;
       if (!room || message.playerId !== seat.id || message.gameCode !== room.code) {
@@ -211,13 +228,15 @@ function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeout
         if (message.type === 'LEAVE_GAME') {
           remove(state, seat.id);
         } else {
-          if (!['HIDE_CARDS', 'PLAY_AGAIN'].includes(message.type) &&
+          // Match attempts carry a server-issued pile ID. Retry against the
+          // same pile even if another worker has already entered the race.
+          if (!['HIDE_CARDS', 'PLAY_AGAIN', 'MATCH_DISCARD'].includes(message.type) &&
               JSON.stringify(state.game) !== JSON.stringify(original.game)) {
             throw new MoveError('The table changed. Check your cards and try again.');
           }
           session.seen = Date.now();
           state.actor = seat.id;
-          state.event = applyMove(state.game, message);
+          state.event = applyMove(state.game, message, newDeck, receivedAt);
           if (!state.event) {
             seat.send(view(state.game, seat.id, { type: 'GAME_UPDATED' }, seat.id));
             return;
@@ -229,12 +248,13 @@ function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeout
 
     let busy = false;
     ws.on('message', async data => {
+      const receivedAt = Date.now();
       if (busy) return seat.send({ type: 'ERROR', message: 'Wait for your last move to finish.' });
       busy = true;
       let message;
       try {
         message = JSON.parse(data);
-        await handle(message);
+        await handle(message, receivedAt);
       } catch (err) {
         if (!(err instanceof MoveError)) console.error('Room request failed', err.name, err.statusCode);
         if (message?.type === 'RESUME' && !(err instanceof MoveError)) {

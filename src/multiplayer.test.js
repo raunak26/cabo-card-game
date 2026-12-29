@@ -76,9 +76,18 @@ async function discard(index) {
   return move(index, 'DISCARD_DRAWN');
 }
 
-const match = (target, targetCardIndex, giveCardIndex) => ({
-  targetPlayerId: ids[target], targetCardIndex, giveCardIndex
+const match = (target, targetCardIndex, matchId) => ({
+  targetPlayerId: ids[target], targetCardIndex, matchId
 });
+async function settled() {
+  return Promise.all(seats.map(async i => {
+    const [raw] = await once(clients[i], 'message');
+    const result = JSON.parse(raw);
+    expect(result.type).toBe('MATCH_DISCARD_RESULT');
+    expect(result.success).toBe(true);
+    return result.game;
+  }));
+}
 const pair = { playerCardIndex: 2, opponentId: ids[1], opponentCardIndex: 2 };
 
 test('each player sees the top two once; nobody can play until all hands are hidden', async () => {
@@ -111,15 +120,21 @@ test('matches, penalties and replacements never reveal hand cards', async () => 
   const [drawn, observer] = await move(0, 'DRAW_CARD');
   expect(drawn.drawnCard.value).toBe('3');
   expect(observer.drawnCard).toBeNull();
-  const [first, second] = await move(1, 'MATCH_DISCARD', match(0, 1, 1));
+  await move(1, 'MATCH_DISCARD', match(0, 1, drawn.matchId));
+  const [pending] = await settled();
+  expect(pending.handoff).toEqual({ winnerId: ids[1], recipients: [ids[0]] });
+  const [first, second] = await move(1, 'GIVE_MATCH_CARD', {
+    matchId: pending.matchId, recipientId: ids[0], cardIndex: 1
+  });
   expect(first.currentPlayerId).toBe(ids[0]);
   expect(first.drawnCard).toEqual(drawn.drawnCard);
   expect(first.discardPile.at(-1)).toEqual({ value: 'K', suit: '♦' });
   expect(faces(first, 0)).toEqual(hidden);
   expect(faces(second, 1)).toEqual([null, null, null]);
-  const [, own] = await move(1, 'MATCH_DISCARD', match(1, 0));
+  await move(1, 'MATCH_DISCARD', match(1, 0, first.matchId));
+  const [, own] = await settled();
   expect(faces(own, 1)).toEqual([null, null]);
-  const [wrong, other] = await move(1, 'MATCH_DISCARD', match(0, 0, 1));
+  const [wrong, other] = await move(1, 'MATCH_DISCARD', match(0, 0, own.matchId));
   expect(faces(wrong, 0)).toEqual(faces(first, 0));
   expect(faces(other, 1)).toEqual([null, null, null]);
   expect(wrong.currentPlayerId).toBe(ids[0]);
@@ -136,7 +151,8 @@ test('opponent peek is a private event, not persistent visibility', async () => 
   expect(b.card).toBeUndefined();
   expect(faces(a.game, 1)).toEqual(hidden);
   expect(faces(b.game, 1)).toEqual(hidden);
-  const [shifted] = await move(1, 'MATCH_DISCARD', match(1, 0));
+  await move(1, 'MATCH_DISCARD', match(1, 0, a.game.matchId));
+  const [shifted] = await settled();
   expect(faces(shifted, 1)).toEqual([null, null, null]);
   await move(1, 'DRAW_CARD');
   const [observer, owner] = await move(1, 'REPLACE_CARD', { cardIndex: 2 });
@@ -171,7 +187,8 @@ test.each([true, false])('guided preview stays private across a match, switch=%s
   expect(faces(peek, 0)).toEqual(hidden);
   expect(faces(peek, 1)).toEqual(hidden);
   await rejected(0, 'GUIDED_PEEK', { ...pair, playerCardIndex: 3 }, /inspected/);
-  const [actor, opponent] = await move(1, 'MATCH_DISCARD', match(1, 0));
+  await move(1, 'MATCH_DISCARD', match(1, 0, peek.matchId));
+  const [actor, opponent] = await settled();
   expect(actor.pendingAction.selection.opponentCardIndex).toBe(1);
   expect(opponent.pendingAction.selection).toBeNull();
   expect(faces(opponent, 1)).toEqual([null, null, null]);
@@ -191,8 +208,9 @@ test.each([true, false])('guided preview stays private across a match, switch=%s
 test('matching away an inspected card cancels the swap rather than switching its replacement', async () => {
   await start('2♣ 3♦ Q♥ 4♣ 5♠ A♦ K♥ 6♣ 7♠ K♠');
   await discard(0);
-  await move(0, 'GUIDED_PEEK', pair, [0]);
-  const [a] = await move(1, 'MATCH_DISCARD', match(1, 2));
+  const [peek] = await move(0, 'GUIDED_PEEK', pair, [0]);
+  await move(1, 'MATCH_DISCARD', match(1, 2, peek.matchId));
+  const [a] = await settled();
   expect(a.pendingAction).toBeNull();
   expect(a.currentPlayerId).toBe(ids[1]);
   expect(faces(a, 1)).toEqual([null, null, null]);
@@ -278,8 +296,8 @@ test.each([['9♠', 'PEEK_OPPONENT_CARD'], ['J♣', 'SWITCH_CARDS'], ['K♣', 'G
   'Cabo blocks %s and matches, then exactly one opponent turn finishes the game',
   async (lastCard, action) => {
     await start(`A♥ 2♠ 3♦ Q♠ K♦ 2♥ 4♥ 3♣ 5♠ 6♠ ${lastCard}`);
-    await move(0, 'CALL_CABO');
-    await rejected(1, 'MATCH_DISCARD', match(0, 0, 0), /protected/);
+    const [called] = await move(0, 'CALL_CABO');
+    await rejected(1, 'MATCH_DISCARD', match(0, 0, called.matchId), /protected/);
     const [turn] = await discard(0);
     expect(turn).toMatchObject({ currentPlayerId: ids[1], caboTurnsRemaining: 1 });
     await discard(1);

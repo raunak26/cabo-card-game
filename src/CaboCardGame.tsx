@@ -34,6 +34,9 @@ interface Game {
   currentTurn: number;
   deck: Array<Card | null>;
   discardPile: Card[];
+  matchId: string;
+  matchRace: { entered: boolean; remainingMs: number } | null;
+  handoff: { winnerId: string; recipients: string[] } | null;
   round: number;
   drawnCard: Card | null;
   currentPlayerId: string | null;
@@ -67,6 +70,7 @@ type MessageType =
   | 'COMPLETE_GUIDED_SWITCH'
   | 'SKIP_ACTION'
   | 'MATCH_DISCARD'
+  | 'GIVE_MATCH_CARD'
   | 'LEAVE_GAME'
   | 'GAME_CREATED'
   | 'GAME_JOINED'
@@ -83,6 +87,8 @@ type MessageType =
   | 'GUIDED_CARDS_PEEKED'
   | 'CARDS_SWITCHED'
   | 'MATCH_DISCARD_RESULT'
+  | 'MATCH_PENDING'
+  | 'MATCH_CARD_GIVEN'
   | 'GAME_LEFT'
   | 'PLAYER_LEFT'
   | 'ERROR';
@@ -362,7 +368,10 @@ function Rules() {
       <dt>K ♠ ♣</dt><dd>Look at both cards, then decide whether to swap.</dd>
     </dl>
     <h3>Match at any time</h3>
-    <p>Choose Match, then select a card of the same rank as the top discard. Ignore suit and color. Match someone else’s card and give them one of yours. Guess wrong and take an extra hidden card.</p>
+    <p>Choose Match, then tap your card or an opponent’s card to play it immediately. Match the public discard by rank, not suit or color. A wrong guess costs you an extra hidden card.</p>
+    <h3>First to the pile</h3>
+    <p>The first correct tap to reach the server wins. Other correct taps within half a second lose the race. Only the winning card goes on the pile.</p>
+    <p>If you played someone else’s card, give them a card first. Then give one card to each runner-up, in order, without giving anyone two. You choose the cards. If you run out, you’re done. The new discard is open for matching again.</p>
     <h3>Calling Cabo</h3>
     <p>Call before you draw. Your hand is protected. Finish your turn, then everyone else gets one last turn before the reveal.</p>
     <h3>Scoring</h3>
@@ -408,7 +417,8 @@ const actionNames: Record<PendingActionType, string> = {
 };
 
 function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => void }) {
-  const [matching, setMatching] = useState(false);
+  const [matchingId, setMatchingId] = useState<string | null>(null);
+  const pile = useRef<HTMLDivElement>(null);
   const [own, setOwn] = useState<number | null>(null);
   const [other, setOther] = useState<Pick | null>(null);
   const active = game.players.find(p => p.id === game.currentPlayerId)!;
@@ -421,8 +431,15 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
   const action = myTurn ? pending?.type : undefined;
   const guided = pending?.selection;
   const opponents = game.players.filter(p => p.id !== me.id);
+  const race = game.matchRace;
+  const handoff = game.handoff;
+  const winner = game.players.find(p => p.id === handoff?.winnerId);
+  const recipient = game.players.find(p => p.id === handoff?.recipients[0]);
+  const giving = winner?.id === me.id;
+  const matching = matchingId === game.matchId && !race?.entered && !handoff;
+  const paused = !!race || !!handoff;
   const canTarget = (p: Player) => p.id !== game.caboCallerId && p.cards.length > 0;
-  const canDraw = myTurn && !draw && !pending && !matching;
+  const canDraw = myTurn && !draw && !pending && !matching && !paused;
   const swap = action === 'blindSwitch' || action === 'guidedSwitch';
   const needOwn = matching || !!draw || action === 'peekOwn' || swap;
   const needOther = matching || action === 'peekOpponent' || swap;
@@ -433,15 +450,35 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
   function resetSelection() {
     setOwn(null);
     setOther(null);
-    setMatching(false);
+    setMatchingId(null);
   }
   // A changed hand can move the chosen slot, even in the middle of another turn.
-  useEffect(resetSelection, [signature, top.suit, top.value, game.caboCallerId, action, guided]);
+  useEffect(() => {
+    setOwn(null);
+    setOther(null);
+  }, [signature, game.matchId, game.caboCallerId, action, guided?.opponentId, paused]);
+  useEffect(() => setMatchingId(null), [game.matchId, game.caboCallerId]);
   function execute(type: MessageType, payload?: Record<string, unknown>) {
     resetSelection();
     send(type, payload);
   }
-  function select(player: Player, index: number) {
+  function select(player: Player, index: number, button: HTMLButtonElement) {
+    if (matching) {
+      execute('MATCH_DISCARD', {
+        matchId: game.matchId, targetPlayerId: player.id, targetCardIndex: index
+      });
+      const end = pile.current?.querySelector('.face')?.getBoundingClientRect();
+      if (end && button.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        const start = button.getBoundingClientRect();
+        const dx = end.left - start.left + (end.width - start.width) / 2;
+        const dy = end.top - start.top + (end.height - start.height) / 2;
+        button.animate([
+          { transform: 'none', zIndex: 2 },
+          { transform: `translate(${dx}px,${dy}px) rotate(-8deg)`, opacity: 0.25, zIndex: 2 }
+        ], { duration: 300, easing: 'ease-out' });
+      }
+      return;
+    }
     if (player.id === me.id) {
       setOwn(own === index ? null : index);
     } else {
@@ -451,8 +488,10 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
   function hand(player: Player) {
     const mine = player.id === me.id;
     const protectedHand = !mine && player.id === game.caboCallerId;
-    const enabled = (matching || !guided) && (mine ? needOwn : needOther && !protectedHand);
-    return <div key={player.id} className={`hand ${mine ? 'mine' : ''} ${active.id === player.id ? 'active' : ''}`}>
+    const enabled = handoff ? giving && mine :
+      (matching || (!paused && !guided)) && (mine ? needOwn : needOther && !protectedHand);
+    const highlighted = handoff ? recipient?.id === player.id : active.id === player.id;
+    return <div key={player.id} className={`hand ${mine ? 'mine' : ''} ${highlighted ? 'active' : ''}`}>
       <div className="hand-name">
         <Avatar index={game.players.indexOf(player)}/>
         <strong className="truncate" title={player.name}>{mine ? 'You' : player.name}</strong>
@@ -463,7 +502,7 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
           const selected = mine ? own === i : other?.playerId === player.id && other?.index === i;
           const label = `${mine ? 'Your' : player.name + '’s'} card ${i+1}, ${card ? getCardDisplay(card) : 'face down'}`;
           return <button key={i} aria-label={label} aria-pressed={selected}
-            disabled={!enabled} onClick={() => select(player,i)}>
+            disabled={!enabled} onClick={event => select(player,i,event.currentTarget)}>
             <CardFace card={card}/>
             {selected && <span className="selection-mark"><Icon name="check" size={15}/></span>}
           </button>;
@@ -482,22 +521,31 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
   const otherLabel = other && target ? describeCard(target, other.index) : '';
   const pairReady = own !== null && other && target && canTarget(target);
   function controls() {
-    if (matching) {
-      const ready = own !== null && (!other || pairReady);
+    if (handoff && winner && recipient) {
+      if (!giving) return <>
+        <h2>{winner.name} won the match</h2>
+        <p>Waiting for {winner.name} to give {recipient.id === me.id ? 'you' : recipient.name} a card.</p>
+      </>;
       return <>
-        <h2>Match {top.value}</h2>
-        <p>{other ? own === null ? `Choose a card to give ${target?.name}.` : `Discard ${otherLabel} and give ${selfLabel}.` :
-          own === null ? 'Choose your card or an opponent’s card of the same rank.' : `Discard ${selfLabel}, or pick an opponent’s card to trade it for.`}</p>
-        <small>Wrong guess? You take one extra card.</small>
-        <div className="row">
-          <button className="btn primary" disabled={!ready} onClick={() => execute('MATCH_DISCARD',{
-            targetPlayerId: other?.playerId ?? me.id, targetCardIndex: other?.index ?? own,
-            giveCardIndex: other ? own : undefined
-          })}>Confirm match</button>
-          <button className="link" onClick={resetSelection}>Cancel</button>
-        </div>
+        <h2>Give {recipient.name} a card</h2>
+        <p>{own === null ? 'You won the match. Choose one of your face-down cards.' : `Give ${selfLabel} to ${recipient.name}?`}</p>
+        <button className="btn primary" disabled={own === null} onClick={() => execute('GIVE_MATCH_CARD', {
+          matchId: game.matchId, recipientId: recipient.id, cardIndex: own
+        })}>Give card <Icon name="arrow" size={18}/></button>
+        {handoff.recipients.length > 1 && me.cards.length > 1 &&
+          <small>Next: {game.players.find(p => p.id === handoff.recipients[1])?.name}</small>}
       </>;
     }
+    if (matching) return <>
+      <h2>Match {top.value}</h2>
+      <p>Tap your card or an opponent’s card to play it immediately.</p>
+      <small>Wrong guess? You take one extra card.</small>
+      <button className="link" onClick={resetSelection}>Cancel</button>
+    </>;
+    if (race) return <>
+      <h2>{race.entered ? 'Checking the pile…' : 'Race to the pile!'}</h2>
+      <p>{race.entered ? 'The first correct match wins.' : `Match a ${top.value} before the race closes.`}</p>
+    </>;
     if (!myTurn) return <>
       <h2>{active.name}’s turn</h2>
       <p>{pending ? `${active.name} is using a ${getCardDisplay(pending.card)}.` : 'Watch the discard pile. You can match even when it’s not your turn.'}</p>
@@ -569,13 +617,17 @@ function GameTable({ game, me, send, onCall }: ScreenProps & { onCall: () => voi
           onClick={() => execute('DRAW_CARD')}>
           <CardFace card={null}/><small>Deck · {game.deck.length}</small>
         </button>
-        <div className="pile"><CardFace card={top}/><small>Discard</small></div>
+        <div className="pile" ref={pile}>
+          <CardFace card={top}/>
+          <small>Discard</small>
+          {race && <span className="race-clock" style={{ animationDuration: `${race.remainingMs}ms` }}/>}
+        </div>
         {draw && <div className="pile fresh"><CardFace card={draw}/><small>Drawn</small></div>}
       </div>
       <div className="action-area">
         <div className="instruction" aria-live="polite">{controls()}</div>
-        {!matching && <button className="match-link" disabled={!me.cards.length}
-          onClick={() => {resetSelection(); setMatching(true);}}>
+        {!matching && !handoff && !race?.entered && <button className="match-link" disabled={!me.cards.length}
+          onClick={() => {resetSelection(); setMatchingId(game.matchId);}}>
           <Icon name="cards" size={18}/>Match {getCardDisplay(top)}
         </button>}
       </div>
@@ -755,6 +807,7 @@ function CaboCardGame() {
             setNotice('Cards switched.');
             break;
           case 'MATCH_DISCARD_RESULT':
+          case 'MATCH_CARD_GIVEN':
             if (message.message) setNotice(message.message);
             break;
           case 'ERROR':

@@ -5,6 +5,7 @@ const WebSocket = require('ws');
 const { randomInt, randomUUID } = require('node:crypto');
 
 const REJOIN_MS = 5 * 60 * 1000;
+const MATCH_MS = 500;
 
 function roomCode() {
   return randomInt(36 ** 6).toString(36).padStart(6, '0').toUpperCase();
@@ -28,9 +29,14 @@ function sendError(client, message) {
 
 function serializeGameForPlayer(game, viewerId) {
   const action = game.pendingAction;
-  const { finalTurns, ...state } = game;
+  const { finalTurns, matchRace, ...state } = game;
   return {
     ...state,
+    // Don't reveal which face-down slots other players think will match.
+    matchRace: matchRace && {
+      entered: matchRace.attempts.some(a => a.playerId === viewerId),
+      remainingMs: Math.max(0, matchRace.closesAt - Date.now())
+    },
     caboTurnsRemaining: finalTurns.length,
     deck: game.deck.map(() => null),
     drawnCard: game.currentPlayerId === viewerId ? game.drawnCard : null,
@@ -84,6 +90,12 @@ function drawFromDeck(game) {
   return game.deck.pop() || null;
 }
 
+function discard(game, card) {
+  game.discardPile.push(card);
+  // Even consecutive matches of the same rank are separate races.
+  game.matchId = randomUUID();
+}
+
 function calculateCardValue(card) {
   switch (card.value) {
     case 'A':
@@ -132,6 +144,101 @@ function switchCards(player, opponent, selection) {
   opponent.cards[opponentCardIndex] = own;
 }
 
+function attemptMatch(game, message, receivedAt) {
+  if (game?.state !== 'playing') throw new MoveError('Game is not currently playing');
+  const { playerId, targetPlayerId, targetCardIndex } = message;
+  const actor = getPlayer(game, playerId);
+  const target = getPlayer(game, targetPlayerId);
+  const top = game.discardPile.at(-1);
+  if (!actor?.cards.length || !target || !top) throw new MoveError('Cannot match right now');
+  if (!game.matchId || message.matchId !== game.matchId) {
+    throw new MoveError('The pile changed. Match the new top card.');
+  }
+  if (!isValidCardIndex(target, targetCardIndex)) throw new MoveError('Invalid target card');
+  if (isProtectedTarget(game, playerId, targetPlayerId)) {
+    throw new MoveError('That player called Cabo, so their cards are protected');
+  }
+  const race = game.matchRace;
+  if (race && receivedAt >= race.closesAt) throw new MoveError('That race has closed');
+  if (race?.attempts.some(a => a.playerId === playerId)) {
+    throw new MoveError('You already entered this race');
+  }
+
+  const success = target.cards[targetCardIndex].value === top.value;
+  if (!success) {
+    const penalty = drawFromDeck(game);
+    if (!penalty) throw new MoveError('No cards left for a penalty');
+    actor.cards.push(penalty);
+    if (race) race.attempts.push({ playerId, success });
+    return { type: 'MATCH_DISCARD_RESULT', playerId, targetPlayerId, success,
+      message: `${actor.name} guessed wrong and took a penalty card.` };
+  }
+
+  // Workers can commit out of order. Compare server receipt times, not
+  // browser timestamps or queue completion times. Freeze all slots until close.
+  if (!race) game.matchRace = { closesAt: receivedAt + MATCH_MS, attempts: [] };
+  game.matchRace.closesAt = Math.min(game.matchRace.closesAt, receivedAt + MATCH_MS);
+  game.matchRace.attempts.push({ playerId, targetPlayerId, targetCardIndex, receivedAt, success });
+  return { type: 'MATCH_PENDING' };
+}
+
+function updateHandoff(game) {
+  const handoff = game.handoff;
+  if (handoff) {
+    const winner = getPlayer(game, handoff.winnerId);
+    handoff.recipients = handoff.recipients.filter(id => getPlayer(game, id));
+    if (winner?.cards.length && handoff.recipients.length) return;
+    game.handoff = null;
+  }
+  if (game.matchRace) return;
+  if (game.caboCallerId && !game.finalTurns.length) return finishGame(game);
+  // A guided switch may end the round. Score only after every gift is delivered.
+  refreshGuidedSelection(game);
+}
+
+// Only server timers can close a race. Returning null makes competing timers
+// harmless if another worker has already committed the result.
+function resolveMatch(game, now = Date.now()) {
+  const race = game.matchRace;
+  if (!race || now < race.closesAt) return null;
+  const [first, ...others] = race.attempts
+    .filter(a => a.success && a.receivedAt < race.closesAt)
+    .sort((a, b) => a.receivedAt - b.receivedAt);
+  game.matchRace = null;
+  const winner = getPlayer(game, first.playerId);
+  const target = getPlayer(game, first.targetPlayerId);
+  const [card] = target.cards.splice(first.targetCardIndex, 1);
+  discard(game, card);
+
+  // Replace an opponent's discarded card first. Never charge twice for
+  // someone who also raced to play that very card.
+  const losers = others.map(a => a.playerId);
+  const recipients = [...new Set([target.id, ...losers])].filter(id => id !== winner.id);
+  game.handoff = { winnerId: winner.id, recipients };
+  updateHandoff(game);
+  const names = losers.map(id => getPlayer(game, id).name);
+  const result = losers.length
+    ? `${winner.name} beat ${new Intl.ListFormat('en').format(names)} to the pile!`
+    : `${winner.name} matched ${target === winner ? 'their own' : target.name + "'s"} ${card.value}.`;
+  return { type: 'MATCH_DISCARD_RESULT', playerId: winner.id, targetPlayerId: target.id,
+    success: true, message: result };
+}
+
+function giveMatchCard(game, message) {
+  const handoff = game.handoff;
+  if (!handoff || message.playerId !== handoff.winnerId || message.matchId !== game.matchId ||
+      message.recipientId !== handoff.recipients[0]) {
+    throw new MoveError('That handoff is not pending');
+  }
+  const winner = getPlayer(game, handoff.winnerId);
+  if (!isValidCardIndex(winner, message.cardIndex)) throw new MoveError('Choose one of your cards');
+  const recipient = getPlayer(game, handoff.recipients.shift());
+  const [card] = winner.cards.splice(message.cardIndex, 1);
+  recipient.cards.push(card);
+  updateHandoff(game);
+  return { type: 'MATCH_CARD_GIVEN', message: `${winner.name} gave ${recipient.name} a card.` };
+}
+
 // A room can be restored from JSON, so compare cards by rank and suit, not reference.
 function refreshGuidedSelection(game) {
   const action = game.pendingAction;
@@ -157,6 +264,8 @@ function finishGame(game) {
     rank: 1 + game.players.filter((other) => other.score < score).length
   })).sort((a, b) => a.rank - b.rank);
   game.state = 'finished';
+  game.matchRace = null;
+  game.handoff = null;
   game.currentPlayerId = null;
   game.drawnCard = null;
   game.pendingAction = null;
@@ -168,7 +277,14 @@ function completeTurn(game, completedPlayerId) {
 
   if (game.caboCallerId) {
     game.finalTurns = game.finalTurns.filter((id) => id !== completedPlayerId);
-    if (!game.finalTurns.length) return finishGame(game);
+    if (!game.finalTurns.length) {
+      if (!game.matchRace && !game.handoff) return finishGame(game);
+      // The last active seat left during a race. Keep a valid table until
+      // the handoffs finish; no further turn will be played.
+      game.currentTurn = 0;
+      game.currentPlayerId = game.players[0].id;
+      return;
+    }
     game.currentTurn = game.players.findIndex((player) => player.id === game.finalTurns[0]);
   } else {
     game.currentTurn = (game.currentTurn + 1) % game.players.length;
@@ -222,6 +338,9 @@ function createGame(code, hostId, hostName) {
     currentTurn: 0,
     deck: [],
     discardPile: [],
+    matchId: null,
+    matchRace: null,
+    handoff: null,
     round: 0,
     results: [],
     drawnCard: null,
@@ -238,6 +357,9 @@ function startRound(game, newDeck) {
   game.results = [];
   game.deck = newDeck();
   game.discardPile = [];
+  game.matchId = null;
+  game.matchRace = null;
+  game.handoff = null;
   game.currentTurn = 0;
   game.currentPlayerId = null;
   game.drawnCard = null;
@@ -268,7 +390,7 @@ function updateRoster(game, newDeck, event) {
   if (game.state === 'memorizing' && game.players.every((p) => p.memorized)) {
     game.state = 'playing';
     game.currentPlayerId = game.players[0].id;
-    game.discardPile.push(drawFromDeck(game));
+    discard(game, drawFromDeck(game));
   }
   if (game.state === 'finished' && game.players.every((p) => p.readyForRematch)) {
     if (game.players.length >= 2) return startRound(game, newDeck);
@@ -293,6 +415,14 @@ function removePlayer(game, playerId, newDeck) {
   if ((game.state === 'playing' || game.state === 'memorizing') && game.players.length === 1) {
     returnToLobby(game);
   } else if (game.state === 'playing') {
+    if (game.matchRace) {
+      const race = game.matchRace;
+      race.attempts = race.attempts.filter(a => a.playerId !== playerId && a.targetPlayerId !== playerId);
+      if (!race.attempts.some(a => a.success && a.receivedAt < race.closesAt)) {
+        game.matchRace = null;
+        game.matchId = randomUUID();
+      }
+    }
     if (game.currentPlayerId === playerId) {
       // The next seat has shifted into the departing player's position.
       game.currentTurn = leavingIndex - 1;
@@ -300,15 +430,23 @@ function removePlayer(game, playerId, newDeck) {
     } else {
       game.currentTurn = game.players.findIndex((player) => player.id === game.currentPlayerId);
       game.finalTurns = game.finalTurns.filter((id) => id !== playerId);
-      refreshGuidedSelection(game);
     }
+    updateHandoff(game);
   }
 
   return updateRoster(game, newDeck, 'PLAYER_LEFT');
 }
 
 // Apply one command synchronously, independent of where the players are connected.
-function applyMove(game, message, newDeck = createDeck) {
+function applyMove(game, message, newDeck = createDeck, receivedAt = Date.now()) {
+  if (message.type !== 'LEAVE_GAME') {
+    if (game?.handoff && message.type !== 'GIVE_MATCH_CARD') {
+      throw new MoveError('Wait for the winner to give out cards');
+    }
+    if (game?.matchRace && message.type !== 'MATCH_DISCARD') {
+      throw new MoveError('Wait for the match race to finish');
+    }
+  }
   switch (message.type) {
     case 'JOIN_GAME': {
       if (!game) {
@@ -413,7 +551,7 @@ function applyMove(game, message, newDeck = createDeck) {
 
       const oldCard = player.cards[message.cardIndex];
       player.cards[message.cardIndex] = game.drawnCard;
-      game.discardPile.push(oldCard);
+      discard(game, oldCard);
       completeTurn(game, message.playerId);
       return {
         type: 'CARD_REPLACED',
@@ -431,7 +569,7 @@ function applyMove(game, message, newDeck = createDeck) {
 
       const discardedCard = game.drawnCard;
       const actionType = getActionType(discardedCard);
-      game.discardPile.push(discardedCard);
+      discard(game, discardedCard);
       game.drawnCard = null;
 
       if (!actionType) {
@@ -538,6 +676,7 @@ function applyMove(game, message, newDeck = createDeck) {
       }
 
       switchCards(player, opponent, message);
+      game.matchId = randomUUID();
       completeTurn(game, message.playerId);
       return { type: 'CARDS_SWITCHED' };
     }
@@ -603,67 +742,18 @@ function applyMove(game, message, newDeck = createDeck) {
 
       if (message.shouldSwitch) {
         switchCards(player, opponent, selection);
+        game.matchId = randomUUID();
       }
 
       completeTurn(game, message.playerId);
       return { type: message.shouldSwitch ? 'CARDS_SWITCHED' : 'ACTION_COMPLETED' };
     }
 
-    case 'MATCH_DISCARD': {
-      if (!game || game.state !== 'playing') {
-        throw new MoveError('Game is not currently playing');
-      }
+    case 'MATCH_DISCARD':
+      return attemptMatch(game, message, receivedAt);
 
-      const actor = getPlayer(game, message.playerId);
-      const target = getPlayer(game, message.targetPlayerId);
-      const topDiscard = game.discardPile[game.discardPile.length - 1];
-      if (!actor || !target || !topDiscard) {
-        throw new MoveError('Cannot match the discard pile right now');
-      }
-
-      if (!isValidCardIndex(target, message.targetCardIndex)) {
-        throw new MoveError('Invalid target card');
-      }
-
-      if (isProtectedTarget(game, message.playerId, message.targetPlayerId)) {
-        throw new MoveError('That player called Cabo, so their cards are protected');
-      }
-
-      const targetCard = target.cards[message.targetCardIndex];
-      const success = targetCard.value === topDiscard.value;
-      let resultMessage;
-
-      if (success && target.id === actor.id) {
-        const [discarded] = actor.cards.splice(message.targetCardIndex, 1);
-        game.discardPile.push(discarded);
-        resultMessage = `${actor.name} correctly discarded their own ${discarded.value}.`;
-      } else if (success) {
-        if (!isValidCardIndex(actor, message.giveCardIndex)) {
-          throw new MoveError('Choose one of your cards to give them');
-        }
-
-        const [discarded] = target.cards.splice(message.targetCardIndex, 1);
-        const [givenCard] = actor.cards.splice(message.giveCardIndex, 1);
-        target.cards.push(givenCard);
-        game.discardPile.push(discarded);
-        resultMessage = `${actor.name} correctly discarded ${target.name}'s ${discarded.value} and gave them a card.`;
-      } else {
-        const penaltyCard = drawFromDeck(game);
-        if (penaltyCard) {
-          actor.cards.push(penaltyCard);
-        }
-        resultMessage = `${actor.name} guessed wrong and took a penalty card.`;
-      }
-
-      if (success) refreshGuidedSelection(game);
-      return {
-        type: 'MATCH_DISCARD_RESULT',
-        playerId: message.playerId,
-        targetPlayerId: message.targetPlayerId,
-        success,
-        message: resultMessage
-      };
-    }
+    case 'GIVE_MATCH_CARD':
+      return giveMatchCard(game, message);
 
     case 'LEAVE_GAME':
       return removePlayer(game, message.playerId, newDeck);
@@ -686,7 +776,20 @@ function createServer({ port = 8080, newDeck = createDeck, timeoutMs = REJOIN_MS
   const games = new Map();
   const clients = new Map();
   const sessions = new Map();
+  const matchTimers = new Map();
+  function scheduleMatch(game) {
+    clearTimeout(matchTimers.get(game));
+    matchTimers.delete(game);
+    if (!game.matchRace || !game.players.length) return;
+    const timer = setTimeout(() => {
+      const event = resolveMatch(game);
+      if (event) broadcast(game, event, event.playerId);
+      else scheduleMatch(game);
+    }, Math.max(0, game.matchRace.closesAt - Date.now()));
+    matchTimers.set(game, timer);
+  }
   function broadcast(game, event, actorId) {
+    scheduleMatch(game);
     for (const [socket, seat] of clients) {
       if (seat.game !== game) continue;
       const payload = view(game, seat.playerId, event, actorId);
@@ -712,7 +815,10 @@ function createServer({ port = 8080, newDeck = createDeck, timeoutMs = REJOIN_MS
     const { game, playerId } = seat;
     const event = removePlayer(game, playerId, newDeck);
     if (game.players.length) broadcast(game, event, playerId);
-    else games.delete(game.code);
+    else {
+      scheduleMatch(game);
+      games.delete(game.code);
+    }
   }
   server.on('connection', (ws) => {
     ws.on('error', () => ws.terminate());
@@ -763,6 +869,8 @@ function createServer({ port = 8080, newDeck = createDeck, timeoutMs = REJOIN_MS
     });
   });
   server.on('close', () => {
+    for (const timer of matchTimers.values()) clearTimeout(timer);
+    matchTimers.clear();
     for (const seat of sessions.values()) clearTimeout(seat.timer);
     sessions.clear();
   });
@@ -773,4 +881,4 @@ if (require.main === module) {
   createServer().on('listening', () => console.log('Cabo WebSocket server running on ws://localhost:8080'));
 }
 
-module.exports = { createServer, roomCode, validateEntry, createGame, applyMove, MoveError, view, REJOIN_MS };
+module.exports = { createServer, roomCode, validateEntry, createGame, applyMove, resolveMatch, MoveError, view, REJOIN_MS };
