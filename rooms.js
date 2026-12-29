@@ -1,6 +1,6 @@
 const { randomUUID } = require('node:crypto');
 const { WebSocketServer, WebSocket } = require('ws');
-const { roomCode, validateEntry, createGame, applyMove, MoveError, view } = require('./server');
+const { roomCode, validateEntry, createGame, applyMove, MoveError, view, REJOIN_MS } = require('./server');
 
 const TTL = 3600;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -40,7 +40,8 @@ class Room {
         for (const seat of this.seats) {
           if (!member(item, seat)) {
             seat.detach();
-            seat.send({ type: 'GAME_LEFT' });
+            const replaced = item.sessions.some(s => s.id === seat.id);
+            seat.send({ type: 'GAME_LEFT', message: replaced ? 'Your seat is open in another tab.' : undefined });
           } else if (item.event) {
             const payload = view(item.game, seat.id, item.event, item.actor);
             if (payload) seat.send(payload);
@@ -76,7 +77,7 @@ class Room {
 }
 
 function member(snapshot, seat) {
-  return snapshot?.sessions.find(s => s.id === seat.id && s.token === seat.token);
+  return snapshot?.sessions.find(s => s.id === seat.id && s.token === seat.token && s.connection === seat.connection);
 }
 
 function remove(snapshot, id) {
@@ -85,7 +86,7 @@ function remove(snapshot, id) {
   snapshot.event = applyMove(snapshot.game, { type: 'LEAVE_GAME', playerId: id });
 }
 
-function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeoutMs = 75000 } = {}) {
+function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeoutMs = REJOIN_MS + heartbeatMs } = {}) {
   const rooms = new Map();
   const wss = new WebSocketServer({
     server, maxPayload: 4096,
@@ -129,6 +130,7 @@ function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeout
   wss.on('connection', ws => {
     const seat = {
       ws,
+      connection: randomUUID(),
       send(payload) {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
       },
@@ -161,7 +163,7 @@ function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeout
       try {
         await room.run(async () => {
           await room.commit(state => {
-            const session = { id: seat.id, token: seat.token, seen: Date.now() };
+            const session = { id: seat.id, token: seat.token, connection: seat.connection, seen: Date.now() };
             if (create) {
               if (state) throw new MoveError('Room code in use. Please try again.');
               return { game: createGame(code, seat.id, message.playerName),
@@ -169,9 +171,11 @@ function attachRooms(server, queue, { pollMs = 600, heartbeatMs = 25000, timeout
             }
             if (!state?.sessions.length) throw new MoveError('Game not found');
             if (resume) {
-              const current = member(state, seat);
-              if (!current) throw new MoveError('This seat expired');
-              current.seen = session.seen;
+              // A reload may connect before its previous socket closes. Only the
+              // latest connection can make moves or renew the seat's heartbeat.
+              const current = state.sessions.find(s => s.id === seat.id && s.token === seat.token);
+              if (!current || session.seen - current.seen > timeoutMs) throw new MoveError('This seat expired');
+              Object.assign(current, session);
               state.event = null;
             } else {
               state.event = applyMove(state.game, message);

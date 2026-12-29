@@ -36,10 +36,10 @@ async function rejected(index, type, data, reason) {
   expect(message).toMatchObject({ type: 'ERROR', message: expect.stringMatching(reason) });
 }
 
-async function openRound(order, playerCount = 2) {
+async function openRound(order, playerCount = 2, timeoutMs = 20) {
   seats = Array.from({ length: playerCount }, (_, index) => index);
   clients = [];
-  server = createServer({ port: 0, newDeck: () => deal(order) });
+  server = createServer({ port: 0, newDeck: () => deal(order), timeoutMs });
   await once(server, 'listening');
   clients = seats.map(() => new WebSocket(`ws://127.0.0.1:${server.address().port}`));
   await Promise.all(clients.map((client) => once(client, 'open')));
@@ -200,6 +200,28 @@ test('matching away an inspected card cancels the swap rather than switching its
 });
 
 const tiedDeal = 'A♥ 2♠ 3♦ Q♠ K♦ 2♥ 4♥ K♣ 5♠ 6♠ 4♠';
+
+test('local server restores a private draw and revokes the token on explicit leave', async () => {
+  await openRound(tiedDeal, 2, 2000);
+  await move(1, 'LEAVE_GAME');
+  const [host, guest] = await send(1, 'JOIN_GAME', { playerName: ids[1] });
+  expect(guest.token).toBeTruthy();
+  expect(host.token).toBeUndefined();
+  await move(0, 'START_GAME');
+  await hideAll(2);
+  await discard(0);
+  const [, draw] = await move(1, 'DRAW_CARD');
+  expect(draw.drawnCard).toBeTruthy();
+  clients[1].terminate();
+  clients[1] = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
+  await once(clients[1], 'open');
+  const [restored] = await send(1, 'RESUME', { token: guest.token }, [1]);
+  expect(restored.game).toEqual(draw);
+  await move(1, 'LEAVE_GAME');
+  const [revoked] = await send(1, 'RESUME', { token: guest.token }, [1]);
+  expect(revoked.type).toBe('GAME_LEFT');
+});
+
 async function finish() {
   await move(0, 'CALL_CABO');
   await discard(0);

@@ -31,11 +31,89 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  sessionStorage.clear();
   jest.useRealTimers();
   document.body.replaceChildren();
   window.WebSocket = originalSocket;
   delete navigator.clipboard;
   delete global.IS_REACT_ACT_ENVIRONMENT;
+});
+
+function reloadTab(url = '/') {
+  act(() => root.unmount());
+  root = createRoot(document.body.appendChild(document.createElement('div')));
+  socket.send.mockClear();
+  openMenu(url);
+}
+
+test('refresh restores the same private draw without storing cards or rejoining by name', () => {
+  openMenu('/?room=A12BCD');
+  act(() => document.querySelector('.roll').click());
+  act(() => button('Join room').click());
+  const { playerId } = JSON.parse(socket.send.mock.calls[0][0]);
+  enterLobby('GAME_JOINED');
+  const game = {
+    code: 'A12BCD', state: 'playing', round: 1, currentPlayerId: playerId,
+    players: [playerId, 'other'].map(id => ({ id, name: id, cards: [null, null, null, null] })),
+    discardPile: [{ value: '6', suit: '\u2660' }], deck: [], drawnCard: { value: '3', suit: '\u2665' }
+  };
+  receive({ type: 'CARD_DRAWN', game });
+  const seat = { playerId, gameCode: game.code, token: 'private-seat' };
+  expect(JSON.parse(sessionStorage.getItem('cabo.seat'))).toEqual(seat);
+  reloadTab();
+  expect(button('Create room')).toBeUndefined();
+  expect(JSON.parse(socket.send.mock.calls[0][0])).toEqual({ type: 'RESUME', ...seat });
+  receive({ type: 'GAME_UPDATED', token: seat.token, game });
+  expect(document.querySelector('h2').textContent).toBe('You drew 3\u2665');
+  expect(document.querySelectorAll('[aria-label$="face down"]')).toHaveLength(8);
+  receive({ type: 'GAME_LEFT' });
+  reloadTab();
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(button('Create room')).toBeDefined();
+});
+
+test('an expired seat clears recovery and another room invite is never overridden', () => {
+  openResults();
+  reloadTab('/?room=XYZ123');
+  expect(socket.send).not.toHaveBeenCalled();
+  expect(document.querySelector('.invite-code').textContent).toBe('XYZ123');
+  reloadTab();
+  expect(JSON.parse(socket.send.mock.calls[0][0]).type).toBe('RESUME');
+  receive({ type: 'GAME_LEFT', message: 'This seat expired' });
+  expect(document.querySelector('[role="alert"]').textContent).toBe('This seat expired');
+  expect(sessionStorage.getItem('cabo.seat')).toBeNull();
+  expect(button('Create room').disabled).toBe(false);
+});
+
+test('a network drop after a refresh retries the saved seat, not a fresh join', () => {
+  const game = openResults();
+  reloadTab();
+  const resume = JSON.parse(socket.send.mock.calls[0][0]);
+  act(() => socket.onclose());
+  act(() => window.dispatchEvent(new Event('online')));
+  act(() => socket.onopen());
+  act(() => jest.advanceTimersByTime(1000));
+  expect(socket.send).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(socket.send.mock.calls[1][0])).toEqual(resume);
+  receive({ type: 'GAME_UPDATED', game, token: 'private-seat' });
+  expect(button('Play again')).toBeDefined();
+});
+
+test('blocking tab storage does not break in-memory network recovery', () => {
+  const storage = jest.spyOn(window, 'sessionStorage', 'get').mockImplementation(() => {
+    throw new Error('Storage blocked');
+  });
+  try {
+    openResults();
+    act(() => socket.onclose());
+    act(() => jest.advanceTimersByTime(500));
+    act(() => socket.onopen());
+    expect(JSON.parse(socket.send.mock.calls[0][0])).toMatchObject({
+      type: 'RESUME', gameCode: 'A12BCD', token: 'private-seat'
+    });
+  } finally {
+    storage.mockRestore();
+  }
 });
 
 function openResults() {

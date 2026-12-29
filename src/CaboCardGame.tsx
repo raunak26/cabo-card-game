@@ -100,6 +100,32 @@ const WS_URL = process.env.NODE_ENV === 'development'
   ? 'ws://localhost:8080'
   : `wss://${window.location.host}/api/ws`;
 
+const SEAT_KEY = 'cabo.seat';
+interface Seat { playerId: string; gameCode: string; token: string }
+
+function savedSeat(): Seat | null {
+  try {
+    const seat = JSON.parse(sessionStorage.getItem(SEAT_KEY) || 'null');
+    const invite = new URLSearchParams(window.location.search).get('room');
+    if (typeof seat?.playerId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(seat.playerId) ||
+        typeof seat.gameCode !== 'string' || !/^[0-9A-Z]{6}$/.test(seat.gameCode) ||
+        typeof seat.token !== 'string' || !seat.token || seat.token.length > 128 ||
+        (invite !== null && invite.toUpperCase() !== seat.gameCode)) return null;
+    return { playerId: seat.playerId, gameCode: seat.gameCode, token: seat.token };
+  } catch {
+    return null;
+  }
+}
+
+function rememberSeat(seat: Seat | null) {
+  try {
+    if (seat) sessionStorage.setItem(SEAT_KEY, JSON.stringify(seat));
+    else sessionStorage.removeItem(SEAT_KEY);
+  } catch {
+    // Browsers that block storage can still reconnect using the in-memory seat.
+  }
+}
+
 const getCardDisplay = (card: Card): string => `${card.value}${card.suit}`;
 
 const getCardValue = (card: Card): number => {
@@ -624,7 +650,9 @@ function Dialog({ onClose, children }: { onClose: () => void; children: React.Re
 
 function CaboCardGame() {
   const [game, setGame] = useState<Game | null>(null);
-  const [playerId] = useState(() => `player_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+  const [initialSeat] = useState(savedSeat);
+  const [playerId] = useState(() => initialSeat?.playerId ?? `player_${Date.now()}_${Math.random().toString(36).slice(2)}`);
+  const [restoring, setRestoring] = useState(!!initialSeat);
   const [connected, setConnected] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -674,24 +702,26 @@ function CaboCardGame() {
   useEffect(() => {
     setPopup(null);
     setNotice('');
-    setError('');
+    if (game?.state) setError('');
   }, [game?.state]);
 
   useEffect(() => {
     let retry: number;
     let delay = 500;
-    let seat: { gameCode: string; token: string } | null = null;
+    let seat = initialSeat;
     const connect = () => {
+      window.clearTimeout(retry);
       const ws = new WebSocket(WS_URL);
       socket.current = ws;
       ws.onopen = () => {
         if (seat) {
-          ws.send(JSON.stringify({ type: 'RESUME', ...seat, playerId }));
+          ws.send(JSON.stringify({ type: 'RESUME', ...seat }));
         } else {
           setConnected(true);
         }
       };
       ws.onclose = () => {
+        socket.current = null;
         setConnected(false);
         if (!seat) setGame(null);
         retry = window.setTimeout(connect, delay);
@@ -700,17 +730,20 @@ function CaboCardGame() {
       ws.onmessage = (event) => {
         const message: ServerMessage = JSON.parse(event.data);
         if (message.token && message.game) {
-          seat = { gameCode: message.game.code, token: message.token };
+          seat = { playerId, gameCode: message.game.code, token: message.token };
+          rememberSeat(seat);
+          clearInvite();
+          setRestoring(false);
           delay = 500;
           setConnected(true);
         }
         if (message.game) setGame(message.game);
         switch (message.type) {
-          case 'GAME_JOINED':
-            clearInvite();
-            break;
           case 'GAME_LEFT':
             seat = null;
+            rememberSeat(null);
+            setRestoring(false);
+            setError(message.message || '');
             setConnected(true);
             setGame(null);
             break;
@@ -730,8 +763,14 @@ function CaboCardGame() {
         }
       };
     };
+    const offline = () => socket.current?.close();
+    const online = () => { if (!socket.current) connect(); };
+    window.addEventListener('offline', offline);
+    window.addEventListener('online', online);
     connect();
     return () => {
+      window.removeEventListener('offline', offline);
+      window.removeEventListener('online', online);
       window.clearTimeout(retry);
       if (socket.current) {
         socket.current.onopen = null;
@@ -741,7 +780,7 @@ function CaboCardGame() {
       }
       audio.current?.close();
     };
-  }, [playerId]);
+  }, [playerId, initialSeat]);
 
   const gameCode = game?.code;
   const send = useCallback<Send>((type, payload) => {
@@ -765,12 +804,19 @@ function CaboCardGame() {
         </button>
       </nav>
     </header>
-    {!game && <Menu send={send} connected={connected} error={error} clearError={() => setError('')}/>}
+    {restoring && <main className="waiting">
+      <TableArt/>
+      <section className="room" role="status">
+        <h1>Rejoining your table…</h1>
+        <p>Restoring your seat in room {initialSeat?.gameCode}.</p>
+      </section>
+    </main>}
+    {!game && !restoring && <Menu send={send} connected={connected} error={error} clearError={() => setError('')}/>}
     {game && me && (game.state === 'lobby' ? <Lobby game={game} me={me} send={send}/> :
       game.state === 'memorizing' ? <OpeningPeek game={game} me={me} send={send}/> :
       playing ? <GameTable game={game} me={me} send={send} onCall={() => setPopup('cabo')}/> :
       <Results key={game.round} game={game} me={me} send={send} connected={connected}/>)}
-    {!game && <footer>
+    {!game && !restoring && <footer>
       <span className={`connection ${connected ? 'online' : ''}`} role="status">
         {connected ? 'Connected' : 'Connecting to server…'}
       </span>

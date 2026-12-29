@@ -41,16 +41,22 @@ The development client connects to `ws://localhost:8080`.
 Open [Cabo](https://cabo-card-game-nine.vercel.app), create a room and select
 **Copy room link** in the lobby. Friends can open the link, choose a nickname
 and select **Join room**. They can also enter the six-character room code
-manually on the same site. Invite links only work before the game starts. Keep the
-tab open to keep your seat; choose Leave to exit immediately.
+manually on the same site. Invite links only work before the game starts.
+
+Refresh the original tab or reconnect within five minutes to resume automatically.
+Your hand, turn and pending draw or action stay at the table. Hidden opening
+cards stay hidden. **Leave** releases your seat immediately. A new tab, a
+different device or a nickname alone cannot reclaim a seat.
 
 Production uses a same-origin secure WebSocket at `/api/ws` on Vercel Fluid
 compute. The function uses Vercel Queues in `iad1` with project OIDC, not
 browser credentials. Each worker follows the room's versioned snapshots,
 retained for one hour. They contain the private game state, while browsers
-only receive individual player views. A tab can reconnect with its private
-in-memory seat token. Inactive seats expire after about 75-100 seconds while
-other players are connected. Rooms are temporary, not saved games.
+only receive individual player views. The tab keeps only the room code,
+player ID and private seat token in session storage. With storage blocked,
+network retries still work, but a refresh cannot recover the seat. The server
+allows five minutes plus a heartbeat interval for recovery. Rooms are temporary,
+not saved games.
 
 Run `npm test -- --watchAll=false --runInBand` for local game tests and
 multi-worker WebSocket tests with a simulated queue.

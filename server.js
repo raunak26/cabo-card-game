@@ -2,7 +2,9 @@
 // Run with: node server.js
 
 const WebSocket = require('ws');
-const { randomInt } = require('node:crypto');
+const { randomInt, randomUUID } = require('node:crypto');
+
+const REJOIN_MS = 5 * 60 * 1000;
 
 function roomCode() {
   return randomInt(36 ** 6).toString(36).padStart(6, '0').toUpperCase();
@@ -679,10 +681,11 @@ function view(game, playerId, event, actorId) {
   return { ...event, game: serializeGameForPlayer(game, playerId) };
 }
 
-function createServer({ port = 8080, newDeck = createDeck } = {}) {
+function createServer({ port = 8080, newDeck = createDeck, timeoutMs = REJOIN_MS } = {}) {
   const server = new WebSocket.Server({ port, maxPayload: 4096 });
   const games = new Map();
   const clients = new Map();
+  const sessions = new Map();
   function broadcast(game, event, actorId) {
     for (const [socket, seat] of clients) {
       if (seat.game !== game) continue;
@@ -690,10 +693,22 @@ function createServer({ port = 8080, newDeck = createDeck } = {}) {
       if (payload) send(socket, payload);
     }
   }
-  function leave(ws) {
-    const seat = clients.get(ws);
-    if (!seat) return;
-    clients.delete(ws);
+  function attach(ws, seat, type) {
+    clearTimeout(seat.timer);
+    if (seat.ws) {
+      clients.delete(seat.ws);
+      send(seat.ws, { type: 'GAME_LEFT', message: 'Your seat is open in another tab.' });
+    }
+    seat.ws = ws;
+    clients.set(ws, seat);
+    sessions.set(seat.token, seat);
+    send(ws, { ...view(seat.game, seat.playerId, { type }, seat.playerId),
+      gameCode: seat.game.code, token: seat.token });
+  }
+  function leave(seat) {
+    clearTimeout(seat.timer);
+    clients.delete(seat.ws);
+    sessions.delete(seat.token);
     const { game, playerId } = seat;
     const event = removePlayer(game, playerId, newDeck);
     if (game.players.length) broadcast(game, event, playerId);
@@ -701,38 +716,55 @@ function createServer({ port = 8080, newDeck = createDeck } = {}) {
   }
   server.on('connection', (ws) => {
     ws.on('error', () => ws.terminate());
-    ws.on('close', () => leave(ws));
+    ws.on('close', () => {
+      const seat = clients.get(ws);
+      if (!seat) return;
+      clients.delete(ws);
+      seat.ws = null;
+      seat.timer = setTimeout(() => leave(seat), timeoutMs);
+      seat.timer.unref();
+    });
     ws.on('message', data => {
       try {
         const message = JSON.parse(data);
         const { type, playerId, gameCode, playerName } = message;
         const seat = clients.get(ws);
+        if (type === 'RESUME' && !seat) {
+          const saved = sessions.get(message.token);
+          if (!saved || saved.game.code !== gameCode || saved.playerId !== playerId) {
+            return send(ws, { type: 'GAME_LEFT', message: 'This seat expired' });
+          }
+          return attach(ws, saved, 'GAME_UPDATED');
+        }
         if (type === 'CREATE_GAME' || type === 'JOIN_GAME') {
           if (seat || !validateEntry(message)) throw new MoveError('Enter a name and leave any existing game first');
           if (type === 'CREATE_GAME') {
             let code;
             do { code = roomCode(); } while (games.has(code));
             const game = createGame(code, playerId, playerName);
-            clients.set(ws, { game, playerId });
             games.set(code, game);
-            return send(ws, view(game, playerId, { type: 'GAME_CREATED', gameCode: code }, playerId));
+            return attach(ws, { game, playerId, token: randomUUID() }, 'GAME_CREATED');
           }
         } else if (!seat || seat.playerId !== playerId || seat.game.code !== gameCode) {
           throw new MoveError('You are not in this game');
         }
         if (type === 'LEAVE_GAME') {
-          leave(ws);
+          leave(seat);
           return send(ws, { type: 'GAME_LEFT' });
         }
         const game = games.get(gameCode);
         const event = applyMove(game, message, newDeck);
         if (!event) return send(ws, view(game, playerId, { type: 'GAME_UPDATED' }, playerId));
-        if (type === 'JOIN_GAME') clients.set(ws, { game, playerId });
         broadcast(game, event, playerId);
+        if (type === 'JOIN_GAME') attach(ws, { game, playerId, token: randomUUID() }, 'GAME_JOINED');
       } catch (error) {
         sendError(ws, error instanceof MoveError ? error.message : 'Invalid message');
       }
     });
+  });
+  server.on('close', () => {
+    for (const seat of sessions.values()) clearTimeout(seat.timer);
+    sessions.clear();
   });
   return server;
 }
@@ -741,4 +773,4 @@ if (require.main === module) {
   createServer().on('listening', () => console.log('Cabo WebSocket server running on ws://localhost:8080'));
 }
 
-module.exports = { createServer, roomCode, validateEntry, createGame, applyMove, MoveError, view };
+module.exports = { createServer, roomCode, validateEntry, createGame, applyMove, MoveError, view, REJOIN_MS };

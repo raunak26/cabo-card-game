@@ -137,3 +137,52 @@ test('concurrent joins across workers retain both seats', async () => {
   const { game } = await a.read('GAME_JOINED');
   expect(game.players.map(p => p.name).sort()).toEqual(['Amy', 'Ben', 'Cleo']);
 });
+
+test('refresh takes over one seat across workers and never repeats a hidden opening peek', async () => {
+  const host = await connect(0, 'Amy');
+  const guest = await connect(1, 'Ben');
+  host.send('CREATE_GAME');
+  const room = await host.read('GAME_CREATED');
+  gameCode = room.gameCode;
+  guest.send('JOIN_GAME');
+  await host.read('GAME_JOINED');
+  host.send('START_GAME');
+  await host.read('GAME_STARTED');
+  host.send('HIDE_CARDS', { round: 1 });
+  const hidden = await host.read('GAME_UPDATED');
+  const refreshed = await connect(1, 'Amy');
+  refreshed.send('RESUME', { token: room.token });
+  const restored = await refreshed.read('GAME_UPDATED');
+  expect(restored.game).toEqual(hidden.game);
+  expect(restored.game.players[0].memorized).toBe(true);
+  expect(restored.game.players.flatMap(p => p.cards).filter(Boolean)).toEqual([]);
+  expect((await host.read('GAME_LEFT')).message).toMatch(/another tab/);
+  host.send('LEAVE_GAME');
+  expect((await host.read('ERROR')).message).toMatch(/not in this game/);
+  guest.send('HIDE_CARDS', { round: 1 });
+  const playing = await refreshed.read('GAME_UPDATED');
+  expect(playing.game.currentPlayerId).toBe('Amy');
+  expect(playing.game.players).toHaveLength(2);
+  refreshed.send('LEAVE_GAME');
+  await refreshed.read('GAME_LEFT');
+  refreshed.send('RESUME', { token: room.token });
+  expect((await refreshed.read('GAME_LEFT')).message).toMatch(/expired/);
+});
+
+test('an empty worker cannot revive a seat after the recovery window', async () => {
+  const a = await connect(0, 'Amy');
+  a.send('CREATE_GAME');
+  const room = await a.read('GAME_CREATED');
+  gameCode = room.gameCode;
+  a.ws.terminate();
+  await once(a.ws, 'close');
+  const returning = await connect(1, 'Amy');
+  const now = Date.now.bind(Date);
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => now() + 6 * 60 * 1000);
+  try {
+    returning.send('RESUME', { token: room.token });
+    expect((await returning.read('GAME_LEFT')).message).toMatch(/expired/);
+  } finally {
+    clock.mockRestore();
+  }
+});
